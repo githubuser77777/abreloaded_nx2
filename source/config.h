@@ -165,10 +165,38 @@
 // The SD-card folder holding the .nro + the game files.
 #define GAME_FOLDER  "abreloaded"
 
+#ifndef ABR_TARGET_V4_8_27809
+#define ABR_TARGET_V4_8_27809 0
+#endif
+
+#if ABR_TARGET_V4_8_27809
+#define ABR_SRC_REV          "abr-r41-v4.8.27809"
+#define GAME_PACKAGE         "com.metalbridge.angrybirds42"
+#define GAME_VERSION_NAME    "4.8.27809"
+#define GAME_VERSION_CODE    27809
+#define GAME_VERSION_CODE_STR "27809"
+#define GAME_OBB_MAIN_BASE   ""
+#define GAME_OBB_PATCH_BASE  ""
+#define GAME_ASSET_PACK_1    ""
+#define GAME_ASSET_PACK_2    ""
+#define GAME_ASSET_PACK_3    ""
+#else
 /* Bump when shipping. Printed at compile time (#pragma message in main.c)
  * and at boot, so a stale source tree is obvious from either the build
  * output or debug.log. */
 #define ABR_SRC_REV   "abr-r17-r9-keyboard-deferred"
+#define GAME_PACKAGE         "com.rovio.reloadedport"
+#define GAME_VERSION_NAME    "2.2.16218"
+#define GAME_VERSION_CODE    10007
+#define GAME_VERSION_CODE_STR "10007"
+#define GAME_OBB_MAIN_BASE   "main.10007"
+#define GAME_OBB_PATCH_BASE  "CRDBbgm"
+#define GAME_ASSET_PACK_1    "CRDBvoice"
+#define GAME_ASSET_PACK_2    "CRDBse"
+#define GAME_ASSET_PACK_3    "CRDBmov"
+#endif
+#define GAME_BUILD_FINGERPRINT \
+  "Nintendo/Switch/Switch:13/REL/" GAME_VERSION_CODE_STR ":user/release-keys"
 
 /* ---- Android package name -- VERIFY THIS AGAINST YOUR APK -----------------
  * Returned by our fake getPackageName(). Unity surfaces it as
@@ -182,13 +210,13 @@
  * The package name is not present in libunity/libil2cpp; it lives in the APK's
  * AndroidManifest.xml. This value is NOT a placeholder: it was read directly
  * out of the binary AndroidManifest.xml string pool of the Angry Birds
- * Reloaded APK this port targets, alongside the launcher activity
- * (com.unity3d.player.UnityPlayerActivity) and versionName 2.2.16218.
+ * Reloaded APK for the selected ABR_VERSION profile, alongside versionName
+ * and versionCode.
  *
  * It matters: getPackageName() feeds Application.identifier and the Context
  * path getters, so a wrong value sends persistentDataPath somewhere the game
  * does not expect.                                                          */
-#define GAME_PACKAGE "com.rovio.reloadedport"
+
 
 /* ---- split-asset auto-join (nx_splitjoin.c) ------------------------------
  * This build ships some assets as 1 MiB .split0/.split1/... parts, which Unity
@@ -224,8 +252,9 @@
  *
  * Note that 0 does NOT disable the watchdog thread: it is also the escape hatch
  * that undoes a wedged GC stop-the-world (round 101), so it always runs. */
-#define DEBUG_LOG 0   /* Normal-play build: no log formatting or SD-card writes.
-                       * Set to 1 temporarily when collecting a diagnostic log. */
+#ifndef DEBUG_LOG
+#define DEBUG_LOG 1   /* make DEBUG_LOG=0 builds the silent release NRO. */
+#endif
 
 /* Keep the audio timeline tied to visible progress. Unity performs scene and
  * cutscene setup inside nativeRender(); on Switch that call can block for
@@ -319,11 +348,19 @@
 /* round 68: async-load integration budget, ms per frame. Unity default is
  * 4ms (High would be 50). Bigger = faster scene loads, fewer frames during
  * loading. 0 disables the patch. */
+#if ABR_TARGET_V4_8_27809
+#define ABR_PRELOAD_BUDGET_MS 0
+#else
 #define ABR_PRELOAD_BUDGET_MS 16
+#endif
 /* round 75: NOP UpdatePreloading's early-exit branch so the main thread keeps
  * retrying SingleStep for the whole budget instead of yielding the frame the
  * moment the integrate queue is briefly empty. 0 disables. */
+#if ABR_TARGET_V4_8_27809
+#define ABR_PRELOAD_NO_EARLY_EXIT 0
+#else
 #define ABR_PRELOAD_NO_EARLY_EXIT 1
+#endif
 /* round 69: per-asset "[io] DATA open" trace. Costs an extra fstat plus a
  * log line for each of the ~2200 assets loaded, so keep it off by default. */
 #define ABR_TRACE_DATA_IO 0
@@ -378,8 +415,11 @@
  * recorded -- it had no business costing a 255 MB blocking read on the boot
  * path. The same check now lives in tools/verify_pack.py, run on a PC. */
 
-#define ABR_HAVE_GC_BRIDGE  1   /* DERIVED for this game -- 4 offsets, each confirmed
-                                 * by >=2 independent routes. See nx_patch_abr.h. */
+#if ABR_TARGET_V4_8_27809
+#define ABR_HAVE_GC_BRIDGE  1   /* Unity 6 globals statically derived; runtime unverified. */
+#else
+#define ABR_HAVE_GC_BRIDGE  1   /* Four offsets confirmed by independent routes. */
+#endif
 #define ABR_GC_BRIDGE_SIMPLE 1  /* 1 = Papers, Please's four-offset model (ack on the
                                  * thread's behalf). 0 = Fruit Ninja's real
                                  * stop-the-world, which additionally needs
@@ -432,7 +472,8 @@ extern int screen_height;
  * is NOT a statement that this game is landscape.                          */
 typedef struct {
   int handheld_res;   /* render height in handheld mode: 720 or 1080 */
-  int docked_res;     /* render height when docked:      720 or 1080 */
+  int docked_res;     /* render height when docked:      720, 1080, 1440 or 2160 */
+  int target_fps;     /* Unity frame-rate target: 30 or 60 */
 } Config;
 
 extern Config config;

@@ -9,13 +9,13 @@
  *   498 distinct undefined symbols across the three libraries
  *   493 already covered by the core
  *   ---
- *     5 remain, and they are all in this file.
+ *     5 remain for the original 2.2.16218 profile, and they are all in this
+ * file. Unity 6 (4.8.27809) adds libc and math imports below.
  *
- * That the delta is only five is the headline compatibility result: Angry Birds
- * Reloaded is Unity 2022.3.7f1 / IL2CPP, the same engine generation as Fruit
- * Ninja Classic+ (2022.3.0f1), and its native surface is a near-subset. In
- * particular the whole MediaNDK / AImageReader / ASensor surface that
- * imports_fruitninja_extra.c already stubs is reused unchanged.
+ * The original profile is Unity 2022.3.7f1 / IL2CPP, the same engine generation
+ * as Fruit Ninja Classic+ (2022.3.0f1), and its native surface is a near-subset.
+ * The 4.8.27809 profile is Unity 6000.0.77f1 and uses the additional resolver
+ * entries below rather than reusing the old binary-specific patches.
  *
  * Wire this in exactly like imports_fruitninja_extra.c:
  *   extern DynLibFunction abr_extra_functions[];
@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <math.h>
+#include <ctype.h>
 #include <sys/socket.h>   /* libnx: pulls sys/_iovec.h -- newlib has no sys/uio.h */
 #include "so_util.h"   /* DynLibFunction */
 #include "util.h"      /* debugPrintf */
@@ -102,11 +103,50 @@ static int execl_fake(const char *path, const char *arg0, ...) {
   return -1;
 }
 
+/* ---- Unity 6 libc imports ---------------------------------------------- */
+static char *__gnu_strerror_r_fake(int errnum, char *buf, size_t buflen) {
+  const char *message = strerror(errnum);
+  if (!message) message = "Unknown error";
+  if (!buf || !buflen) return (char *)message;
+
+  size_t len = strlen(message);
+  if (len >= buflen) return (char *)message;
+  memcpy(buf, message, len + 1);
+  return buf;
+}
+
+static char *strcasestr_fake(const char *haystack, const char *needle) {
+  if (!haystack || !needle) return NULL;
+  if (!*needle) return (char *)haystack;
+
+  for (const char *start = haystack; *start; start++) {
+    const char *h = start;
+    const char *n = needle;
+    while (*h && *n &&
+           tolower((unsigned char)*h) == tolower((unsigned char)*n)) {
+      h++;
+      n++;
+    }
+    if (!*n) return (char *)start;
+  }
+  return NULL;
+}
+
 DynLibFunction abr_extra_functions[] = {
+  { "__gnu_strerror_r",          (uintptr_t)&__gnu_strerror_r_fake },
   { "__android_log_buf_write", (uintptr_t)&__android_log_buf_write_fake },
+  { "acosh",                     (uintptr_t)&acosh },
+  { "asinh",                     (uintptr_t)&asinh },
+  { "atanh",                     (uintptr_t)&atanh },
+  { "coshf",                     (uintptr_t)&coshf },
   { "execl",                   (uintptr_t)&execl_fake },
+  { "hypotf",                    (uintptr_t)&hypotf },
   { "nearbyintf",              (uintptr_t)&nearbyintf_fake },
+  { "nextafter",                 (uintptr_t)&nextafter },
   { "perror",                  (uintptr_t)&perror_fake },
+  { "sinhf",                     (uintptr_t)&sinhf },
+  { "strcasestr",                (uintptr_t)&strcasestr_fake },
+  { "tanhf",                     (uintptr_t)&tanhf },
   { "writev",                  (uintptr_t)&writev_fake },
 };
 size_t abr_extra_numfunctions =

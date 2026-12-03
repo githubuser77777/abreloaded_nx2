@@ -45,6 +45,7 @@ static float s_cx, s_cy;
 static int   s_visible   = -1;      /* -1 = not yet decided */
 static int   s_was_docked = -1;
 static int   s_tap_prev  = 0;       /* A or mouse-left held last frame */
+static int   s_swallow_tap = 0;     /* ignore the press that revealed the cursor */
 static int   s_cursor_unlocked = 1; /* false until startup frame delay ends */
 static int   s_cursor_delay_count = 0;
 
@@ -231,24 +232,24 @@ static void png_read_mem(png_structp png, png_bytep out, png_size_t n) {
   s->off += n;
 }
 
-/* Decode to RGBA8 and upload. Returns 1 on success. Render thread only. */
-static int cursor_upload_png(int which) {
-  if (!s_png_bytes[which]) return 0;
+/* Decode to tightly packed RGBA8. Returns a malloc'd buffer or NULL. */
+static uint8_t *decode_png_rgba(int which, int *out_w, int *out_h) {
+  if (!s_png_bytes[which]) return NULL;
   const char *name = cursor_filename(which);
 
   png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-  if (!png) return 0;
+  if (!png) return NULL;
   png_infop info = png_create_info_struct(png);
-  if (!info) { png_destroy_read_struct(&png, NULL, NULL); return 0; }
+  if (!info) { png_destroy_read_struct(&png, NULL, NULL); return NULL; }
 
-  uint8_t   *pixels = NULL;
-  png_bytep *rows   = NULL;
+  uint8_t   *volatile pixels = NULL;
+  png_bytep *volatile rows   = NULL;
   if (setjmp(png_jmpbuf(png))) {          /* libpng error path */
     free(pixels); free(rows);
     png_destroy_read_struct(&png, &info, NULL);
     logf_("nxp: %s decode failed%s\n", name,
           which == CURSOR_POINTER ? " -- using built-in arrow" : "");
-    return 0;
+    return NULL;
   }
 
   PngSrc src = { s_png_bytes[which], s_png_len[which], 0 };
@@ -262,7 +263,7 @@ static int cursor_upload_png(int which) {
           (unsigned)w, (unsigned)h, CURSOR_MAX_DIM, CURSOR_MAX_DIM,
           which == CURSOR_POINTER ? ", using built-in arrow" : "");
     png_destroy_read_struct(&png, &info, NULL);
-    return 0;
+    return NULL;
   }
 
   /* normalise anything to 8-bit RGBA so transparency always works */
@@ -287,6 +288,16 @@ static int cursor_upload_png(int which) {
   png_read_end(png, NULL);
   png_destroy_read_struct(&png, &info, NULL);
   free(rows);
+  *out_w = (int)w;
+  *out_h = (int)h;
+  return pixels;
+}
+
+/* Decode to RGBA8 and upload. Returns 1 on success. Render thread only. */
+static int cursor_upload_png(int which) {
+  int w = 0, h = 0;
+  uint8_t *pixels = decode_png_rgba(which, &w, &h);
+  if (!pixels) return 0;
 
   /* Save the texture binding we are about to disturb -- this runs inside the
    * engine's context, and leaving its texture unbound would corrupt its frame. */
@@ -312,9 +323,9 @@ static int cursor_upload_png(int which) {
   glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);   /* put the engine's back */
   glActiveTexture((GLenum)prev_active);
 
-  s_cursor_w[which] = (int)w;
-  s_cursor_h[which] = (int)h;
-  logf_("nxp: %s %dx%d ready (tex=%u)\n", name,
+  s_cursor_w[which] = w;
+  s_cursor_h[which] = h;
+  logf_("nxp: %s %dx%d ready (tex=%u)\n", cursor_filename(which),
         s_cursor_w[which], s_cursor_h[which], s_cursor_tex[which]);
   return 1;
 }
@@ -728,6 +739,20 @@ void nxp_update(void) {
 
   if (!docked) do_touch();                 /* touchscreen: handheld only */
 
+  /* A hidden cursor otherwise swallows the stick and A silently. Show it on
+   * the first deliberate stick push or A/ZL/ZR press; that press only reveals
+   * the cursor, so it never taps somewhere the player could not see. */
+  if (s_cursor_unlocked && s_visible <= 0) {
+    HidAnalogStickState ls0 = padGetStickPos(&s_pad, 0);
+    const int stick = ls0.x > 16000 || ls0.x < -16000 || ls0.y > 16000 || ls0.y < -16000;
+    if (stick || (pressed & (HidNpadButton_A | HidNpadButton_ZR | HidNpadButton_ZL))) {
+      s_visible = 1;
+      s_tap_prev = (held & (HidNpadButton_A | HidNpadButton_ZR | HidNpadButton_ZL)) ? 1 : 0;
+      s_swallow_tap = s_tap_prev;
+      logf_("nxp: cursor ON (stick/A)\n");
+    }
+  }
+
   /* Mouse first: it sets s_mouse_connected, which gates the gyro below. */
   const int mouse_tap = do_mouse();
   do_gyro();                               /* no-op if off, or if a mouse is in */
@@ -735,10 +760,12 @@ void nxp_update(void) {
   if (s_visible > 0) {
     HidAnalogStickState ls = padGetStickPos(&s_pad, 0);
     if (ls.x || ls.y) {
-      /* panel-space delta (y down): stick +y is up -> -y */
+      /* panel-space delta (y down): stick +y is up -> -y. Speeds are tuned in
+       * 1080p pixels; scale up so a 4K cursor crosses the screen as fast. */
+      const float rs = s_cfg.screen_h > 1080 ? s_cfg.screen_h / 1080.0f : 1.0f;
       float dgx, dgy;
-      nxp_rot_delta(nxp_ctrl_rot(), (ls.x / 32767.0f) * s_stick_speed,
-                    -(ls.y / 32767.0f) * s_stick_speed, &dgx, &dgy);
+      nxp_rot_delta(nxp_ctrl_rot(), (ls.x / 32767.0f) * s_stick_speed * rs,
+                    -(ls.y / 32767.0f) * s_stick_speed * rs, &dgx, &dgy);
       s_cx += dgx; s_cy += dgy;
       clamp_cursor();
     }
@@ -748,10 +775,15 @@ void nxp_update(void) {
     const int tap = ((held & (HidNpadButton_A | HidNpadButton_ZR | HidNpadButton_ZL)) ? 1 : 0)
                     | mouse_tap;
     int phase = 0;
+    if (s_swallow_tap) {                   /* the press that revealed the cursor */
+      if (!tap) s_swallow_tap = 0;
+      s_tap_prev = tap;
+    } else {
     if      ( tap && !s_tap_prev) phase = NXP_DOWN;
     else if ( tap &&  s_tap_prev) phase = NXP_MOVE;
     else if (!tap &&  s_tap_prev) phase = NXP_UP;
     s_tap_prev = tap;
+    }
     if (phase) push(s_cfg.cursor_id, s_cx, s_cy, phase);
   } else {
     s_tap_prev = 0;
@@ -1014,4 +1046,92 @@ void nxp_draw(void) {
   if (was_depth)   glEnable(GL_DEPTH_TEST);
   if (was_cull)    glEnable(GL_CULL_FACE);
   if (was_scissor) glEnable(GL_SCISSOR_TEST);
+}
+
+/* ------------------------------------------------ CPU cursor (Vulkan hosts)
+ * Vulkan presents have no GL context, so the host copies this bitmap into the
+ * swapchain image instead. Same size and hotspot rules as nxp_draw(), already
+ * scaled to render space; alpha is premultiplied against nothing, so the host
+ * copies only pixels with alpha >= 128. */
+static NxpCursorImage s_cpu_img[CURSOR_IMAGES];
+static int s_cpu_tried;
+
+static NxpCursorImage scale_image(const uint8_t *src, int sw, int sh, float scale,
+                                  float hot_x, float hot_y) {
+  NxpCursorImage img = {0};
+  int dw = (int)(sw * scale + 0.5f), dh = (int)(sh * scale + 0.5f);
+  if (dw < 1) dw = 1;
+  if (dh < 1) dh = 1;
+  uint8_t *dst = malloc((size_t)dw * dh * 4);
+  if (!dst) return img;
+  for (int y = 0; y < dh; y++) {
+    const int sy = y * sh / dh;
+    for (int x = 0; x < dw; x++) {
+      const int sx = x * sw / dw;
+      memcpy(dst + ((size_t)y * dw + x) * 4, src + ((size_t)sy * sw + sx) * 4, 4);
+    }
+  }
+  img.rgba = dst; img.w = dw; img.h = dh;
+  img.hot_x = hot_x * scale; img.hot_y = hot_y * scale;
+  return img;
+}
+
+static int arrow_inside(float px, float py, float k) {
+  int in = 0;
+  for (int i = 0, j = ARROW_VERTS - 1; i < ARROW_VERTS; j = i++) {
+    const float xi = s_arrow[i * 2] * k, yi = s_arrow[i * 2 + 1] * k;
+    const float xj = s_arrow[j * 2] * k, yj = s_arrow[j * 2 + 1] * k;
+    if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi))
+      in = !in;
+  }
+  return in;
+}
+
+static NxpCursorImage arrow_image(void) {
+  NxpCursorImage img = {0};
+  const float sc = 2.0f * ((float)s_cfg.screen_h / 1080.0f);
+  const float outline = sc * 1.22f;
+  const int w = (int)(12.0f * outline) + 2, h = (int)(18.0f * outline) + 2;
+  uint8_t *px = calloc((size_t)w * h, 4);
+  if (!px) return img;
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
+      uint8_t *o = px + ((size_t)y * w + x) * 4;
+      const float fx = x + 0.5f, fy = y + 0.5f;
+      if (arrow_inside(fx, fy, sc))           { o[0] = o[1] = o[2] = 255; o[3] = 255; }
+      else if (arrow_inside(fx, fy, outline)) { o[3] = 255; }
+    }
+  img.rgba = px; img.w = w; img.h = h;
+  return img;
+}
+
+int nxp_cursor_image(NxpCursorImage *out) {
+  if (!s_ready || !out) return 0;
+  if (!s_cpu_tried) {
+    s_cpu_tried = 1;
+    const float scale = ((float)s_cfg.screen_h / 1080.0f) * s_cfg.cursor_scale;
+    for (int i = 0; i < CURSOR_IMAGES; i++) {
+      int w = 0, h = 0;
+      uint8_t *raw = decode_png_rgba(i, &w, &h);
+      if (raw) {
+        const float hot_x = w * (i == CURSOR_GRAB ? 0.32f : 0.36f);
+        s_cpu_img[i] = scale_image(raw, w, h, scale, hot_x, h * 0.10f);
+        free(raw);
+      }
+    }
+    if (!s_cpu_img[CURSOR_POINTER].rgba) s_cpu_img[CURSOR_POINTER] = arrow_image();
+    logf_("nxp: CPU cursor ready pointer=%dx%d grab=%dx%d\n",
+          s_cpu_img[CURSOR_POINTER].w, s_cpu_img[CURSOR_POINTER].h,
+          s_cpu_img[CURSOR_GRAB].w, s_cpu_img[CURSOR_GRAB].h);
+  }
+  const int kind = (s_tap_prev && s_cpu_img[CURSOR_GRAB].rgba) ? CURSOR_GRAB : CURSOR_POINTER;
+  if (!s_cpu_img[kind].rgba) return 0;
+  *out = s_cpu_img[kind];
+  out->id = kind;
+  return 1;
+}
+
+void nxp_render_size(int *w, int *h) {
+  if (w) *w = s_cfg.screen_w;
+  if (h) *h = s_cfg.screen_h;
 }

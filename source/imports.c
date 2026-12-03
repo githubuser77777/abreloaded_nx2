@@ -94,15 +94,30 @@ int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list va)
   return 0;
 }
 void __assert2(const char *file, int line, const char *func, const char *expr) {
-  debugPrintf("assert: %s:%d (%s): %s\n", file, line, func, expr); abort();
+  debugLogNote("[abort] assert: %s:%d (%s): %s\n", file, line, func, expr); abort();
 }
 
 // ---------------------------------------------------------------------------
 // stack protector / cxxabi
 // ---------------------------------------------------------------------------
 
+static void abort_trace(void) __attribute__((noreturn, noinline));
+static void abort_trace(void) {
+  uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+  so_module *m = so_find_module_by_addr((const void *)caller);
+  if (m)
+    debugLogNote("[abort] abort() from %s+0x%lx\n", m->name,
+                 (unsigned long)(caller - (uintptr_t)m->load_virtbase));
+  else
+    debugLogNote("[abort] abort() from %p\n", (void *)caller);
+  abort();
+}
+
 uint64_t __stack_chk_guard_fake = 0x0ull; /* match install_bionic_tls's zeroed tpidr+0x28 slot */
-void __stack_chk_fail_fake(void) { debugPrintf("__stack_chk_fail\n"); abort(); }
+void __stack_chk_fail_fake(void) {
+  debugLogNote("[abort] __stack_chk_fail\n");
+  abort();
+}
 
 int  __cxa_atexit_fake(void (*fn)(void *), void *arg, void *dso) { (void)fn; (void)arg; (void)dso; return 0; }
 void __cxa_finalize_fake(void *dso) { (void)dso; }
@@ -442,8 +457,8 @@ static void nx_spread_thread_core(void) {
   u64 mask = 0;
   if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || !mask)
     return;
-  int cores[4], n = 0;
-  for (int i = 0; i < 4; i++) if (mask & (1ull << i)) cores[n++] = i;
+  int cores[8], n = 0;
+  for (int i = 0; i < 8; i++) if (mask & (1ull << i)) cores[n++] = i;
   { static int logged = 0;
     if (!logged) { logged = 1;
       debugPrintf("[cpu] process core mask=0x%llx (%d core(s) usable)\n",
@@ -653,7 +668,11 @@ static int utimensat_stub(int d, const char *p, const void *t, int f) { (void)d;
 static long sendfile_stub(int o, int i, long *off, size_t c) { (void)o; (void)i; (void)off; (void)c; return -1; }
 static void *fdopendir_stub(int fd) { (void)fd; return NULL; }
 static char *inet_ntoa_stub(uint32_t in) { (void)in; static char s[] = "0.0.0.0"; return s; }
-static void _exit_fake(int code) { (void)code; extern void NX_NORETURN __libnx_exit(int rc); __libnx_exit(0); }
+static void _exit_fake(int code) {
+  debugLogNote("[exit] _exit(%d)\n", code);
+  extern void NX_NORETURN __libnx_exit(int rc);
+  __libnx_exit(0);
+}
 
 /* NULL-safe string ops. Unity's SystemInfo device-detection feeds the device
  * model/manufacturer (NULL in our fake JNI) straight into compare/search libc
@@ -1269,7 +1288,7 @@ DynLibFunction dynlib_functions[] = {
   { "openlog", (uintptr_t)&ret0_i },
   { "closelog", (uintptr_t)&ret0_i },
   { "syslog", (uintptr_t)&ret0_i },
-  { "abort", (uintptr_t)&abort },
+  { "abort", (uintptr_t)&abort_trace },
   { "_exit", (uintptr_t)&_exit_fake },
 
   // --- memory ---
@@ -1629,7 +1648,7 @@ void update_imports(void) { /* no runtime hook swaps needed */ }
  * both import resolution and dlsym(). */
 extern DynLibFunction ndk_extra_functions[];  /* imports_ndk_extra.c */
 extern size_t ndk_extra_numfunctions;
-extern DynLibFunction abr_extra_functions[];  /* imports_abr_extra.c -- the 5 */
+extern DynLibFunction abr_extra_functions[];  /* imports_abr_extra.c */
 extern size_t abr_extra_numfunctions;
 static DynLibFunction *g_combined = NULL;
 static int g_combined_n = 0;

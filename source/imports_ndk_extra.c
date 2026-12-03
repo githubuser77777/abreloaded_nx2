@@ -27,6 +27,10 @@
  *  4. cosh / sinh / tanh / environ (4 syms) -- real newlib symbols that the
  *     loader core does not resolve. See the note above the table.
  *
+ * Unity 6 (4.8.27809) additionally imports AChoreographer and AImage_getWidth.
+ * The former has no Android frame scheduler here; return no instance and fail
+ * callbacks closed. The latter belongs to the unsupported camera path.
+ *
  * Every stub logs once through NOTSUP() so debug.log tells you if one is
  * unexpectedly live.
  *
@@ -133,7 +137,34 @@ static int     AImageReader_setImageListener(void) { NOTSUP("AImageReader_setIma
 static void    AImage_delete(void) { NOTSUP("AImage_delete"); }
 static void    AImage_deleteAsync(void) { NOTSUP("AImage_deleteAsync"); }
 static int     AImage_getHardwareBuffer(void) { NOTSUP("AImage_getHardwareBuffer"); return AMEDIA_ERROR_UNSUPPORTED; }
+static int     AImage_getWidth(void *image, int32_t *width) {
+  (void)image;
+  if (width) *width = 0;
+  NOTSUP("AImage_getWidth");
+  return AMEDIA_ERROR_UNSUPPORTED;
+}
 static int64_t AImage_getTimestamp(void) { NOTSUP("AImage_getTimestamp"); return -1; }
+
+/* ---- AChoreographer (Android frame scheduler unavailable on Switch) ----- */
+typedef void (*AChoreographerFrameCallback)(long frameTimeNanos, void *data);
+typedef void (*AChoreographerFrameCallback64)(int64_t frameTimeNanos, void *data);
+
+static void *AChoreographer_getInstance(void) {
+  NOTSUP("AChoreographer_getInstance");
+  return NULL;
+}
+static void AChoreographer_postFrameCallback(void *choreographer,
+                                              AChoreographerFrameCallback callback,
+                                              void *data) {
+  (void)choreographer; (void)callback; (void)data;
+  NOTSUP("AChoreographer_postFrameCallback");
+}
+static void AChoreographer_postFrameCallback64(void *choreographer,
+                                                AChoreographerFrameCallback64 callback,
+                                                void *data) {
+  (void)choreographer; (void)callback; (void)data;
+  NOTSUP("AChoreographer_postFrameCallback64");
+}
 
 /* ---- misc -------------------------------------------------------------- */
 /* ALooper_pollAll -- hand-written below */
@@ -286,6 +317,10 @@ DynLibFunction ndk_extra_functions[] = {
   { "AImage_deleteAsync", (uintptr_t)&AImage_deleteAsync },
   { "AImage_getHardwareBuffer", (uintptr_t)&AImage_getHardwareBuffer },
   { "AImage_getTimestamp", (uintptr_t)&AImage_getTimestamp },
+  { "AImage_getWidth", (uintptr_t)&AImage_getWidth },
+  { "AChoreographer_getInstance", (uintptr_t)&AChoreographer_getInstance },
+  { "AChoreographer_postFrameCallback", (uintptr_t)&AChoreographer_postFrameCallback },
+  { "AChoreographer_postFrameCallback64", (uintptr_t)&AChoreographer_postFrameCallback64 },
   { "ALooper_pollAll", (uintptr_t)&ALooper_pollAll_fake },
   { "ANativeWindow_toSurface", (uintptr_t)&ANativeWindow_toSurface_fake },
   { "socketpair", (uintptr_t)&socketpair_fake },

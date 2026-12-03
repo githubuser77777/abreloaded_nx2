@@ -25,6 +25,28 @@
  * an empty stub, so there is no file, no formatting cost and no SD traffic of
  * any kind. DEBUG_LOG 1 restores normal logging.
  * =========================================================================== */
+/* Direct, lock-free write used by the crash handler. Active in every build,
+ * including DEBUG_LOG 0: a release crash still leaves its faulting address. */
+void debugLogEmergency(char *text, ...) {
+  char line[512];
+  int fd = open(LOG_NAME, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd < 0) return;
+  va_list ap; va_start(ap, text);
+  int n = vsnprintf(line, sizeof line, text, ap);
+  va_end(ap);
+  if (n > 0) {
+    size_t len = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
+    size_t off = 0;
+    while (off < len) {
+      ssize_t w = write(fd, line + off, len - off);
+      if (w <= 0) break;
+      off += (size_t)w;
+    }
+    fsync(fd);
+  }
+  close(fd);
+}
+
 #if DEBUG_LOG
 
 /* Log buffer state. g_log_buf accumulates formatted lines; log_flush_locked
@@ -105,6 +127,13 @@ static int log_is_noisy(const char *text) {
 /* Called by the exception handler so a fault is always recorded. */
 void debugLogForceOn(void) { g_log_on = 1; }
 
+static volatile int g_log_writethrough;
+void debugLogSetWriteThrough(int on) {
+  g_log_writethrough = on;
+  if (!on) debugLogFlush();
+}
+int debugLogWriteThroughActive(void) { return g_log_writethrough == 2; }
+
 /* A rare but important event -- written even in a DEBUG_LOG 0 release build.
  * Reserved for things that happen at most a handful of times in a session
  * (memory pressure, a forced GC resume), never anything per-frame: this writes
@@ -124,7 +153,7 @@ int debugLogNote(char *text, ...) {
 }
 
 int debugPrintf(char *text, ...) {
-  if (!g_log_on || log_is_noisy(text)) return 0;
+  if (!g_log_on || (g_log_writethrough != 2 && log_is_noisy(text))) return 0;
   {
   static char line[2048];
   va_list list;
@@ -151,6 +180,7 @@ int debugPrintf(char *text, ...) {
         memcpy(g_log_buf + g_log_used, line, (size_t)n);
         g_log_used += n;
       }
+      if (g_log_writethrough) log_flush_locked();
     }
   }
   mutexUnlock(&g_log_lock);
@@ -162,6 +192,8 @@ int debugPrintf(char *text, ...) {
 
 int  debugPrintf(char *text, ...)   { (void)text; return 0; }
 int  debugLogNote(char *text, ...)  { (void)text; return 0; }
+void debugLogSetWriteThrough(int on) { (void)on; }
+int  debugLogWriteThroughActive(void) { return 0; }
 void debugLogForceOn(void)          { }
 void debugLogFlush(void)            { }
 void debugLogClose(void)            { }

@@ -300,6 +300,13 @@ static size_t g_gpu_live, g_gpu_peak; static unsigned long g_gpu_n, g_gpu_freed;
  * page bitmap, so they can never fragment newlib and newlib can never fragment
  * them. Falls back to plain memalign if the arena is full or unavailable. */
 #define GPUA_PAGE   0x1000u
+#ifdef __SWITCH2__
+/* OunceVK does not allocate GPU memory through memalign, so on Switch 2 this
+ * arena only serves large page-aligned engine buffers. r36 peaked at 309 MB,
+ * most of it duplicate read-only file maps (now shared). 512 MB keeps room and
+ * returns ~768 MB to the general heap. */
+#define GPUA_BYTES  ((size_t)512 * 1024 * 1024)
+#else
 #define GPUA_BYTES  ((size_t)1280 * 1024 * 1024)   /* contiguous GPU region.
    1152 MB came from FRUIT NINJA ("observed 927 MB live and still failing at
    1024 MB"). That number has never been measured for Angry Birds Reloaded, and
@@ -325,6 +332,7 @@ static size_t g_gpu_live, g_gpu_peak; static unsigned long g_gpu_n, g_gpu_freed;
    fragmentation, now addressed by the two-ended placement below.
    Note gpua_alloc still falls back to memalign and the init ladder still
    shrinks in 64 MB steps, so this is a target, not a hard requirement. */
+#endif /* __SWITCH2__ */
 #define GPUA_MIN    (64u * 1024)                   /* below this, use newlib */
 /* ...and above this too. THE GPU ARENA IS NOT A GENERAL PAGE-ALIGNED ALLOCATOR.
  *
@@ -507,7 +515,9 @@ static void *nx_memalign_inner(size_t al, size_t sz) {
 #else
   void *p = NULL;
   int gpua_missed = 0, gpua_eligible = 0;
-  if (al >= 0x1000 && sz >= GPUA_MIN && sz <= GPUA_MAX) {
+  /* gpua hands out page-aligned runs only; stricter alignments (64 MB mmap
+   * fallback regions) must come from newlib, which honours them. */
+  if (al >= 0x1000 && al <= GPUA_PAGE && sz >= GPUA_MIN && sz <= GPUA_MAX) {
     gpua_eligible = 1;
     p = gpua_alloc(sz);                                     /* dedicated GPU arena */
     if (!p) gpua_missed = 1;   /* arena full (or disabled) -> newlib fallback */

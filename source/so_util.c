@@ -45,6 +45,38 @@ extern Result __nx_jit_unmap_code(void* rx_addr, void* src_addr, size_t size) __
 extern Result __nx_jit_map_alias(void* rx_addr, size_t size) __attribute__((weak));
 static uint8_t *nx2_page_map(const so_module *mod);
 
+static void *nx2_find_stack_reservation(size_t size, void **out_rv) {
+  u64 stack_base = 0, stack_size = 0;
+  svcGetInfo(&stack_base, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0);
+  svcGetInfo(&stack_size, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0);
+  if (!stack_base || !stack_size || size > stack_size) return NULL;
+
+  const u64 stack_end = stack_base + stack_size;
+  u64 addr = stack_base;
+  while (addr < stack_end) {
+    MemoryInfo info;
+    u32 page_info;
+    if (R_FAILED(svcQueryMemory(&info, &page_info, addr))) break;
+    const u64 region_end = info.addr + info.size;
+    if (region_end <= addr) break;
+
+    if (info.type == MemType_Unmapped) {
+      const u64 start = info.addr < stack_base ? stack_base : info.addr;
+      const u64 end = region_end > stack_end ? stack_end : region_end;
+      const u64 candidate = ALIGN_MEM(start, 0x1000);
+      if (candidate <= end && size <= end - candidate) {
+        VirtmemReservation *rv = virtmemAddReservation((void *)candidate, size);
+        if (rv) {
+          *out_rv = (void *)rv;
+          return (void *)candidate;
+        }
+      }
+    }
+    addr = region_end;
+  }
+  return NULL;
+}
+
 typedef struct {
   uintptr_t rx;
   size_t size;
@@ -139,22 +171,36 @@ static Result nx2_map_image(so_module *mod, const uint8_t *is_x_page) {
   if (!__nx_jit_map_code || !__nx_jit_unmap_code)
     return MAKERESULT(Module_Libnx, LibnxError_JitUnavailable);
   const size_t pages = mod->load_size / 0x1000;
+  const size_t max_rw_pages = ((size_t)4 * 1024 * 1024) / 0x1000;
   size_t pg = 0;
   while (pg < pages) {
     const uint8_t executable = is_x_page[pg];
     size_t end = pg + 1;
     while (end < pages && is_x_page[end] == executable) end++;
-    void *dst = (uint8_t *)mod->load_virtbase + pg * 0x1000;
-    void *src = (uint8_t *)mod->load_base + pg * 0x1000;
-    const size_t size = (end - pg) * 0x1000;
-    const Result rc = executable
-      ? __nx_jit_map_code(dst, src, size)
-      : svcMapMemory(dst, src, size);
-    if (R_FAILED(rc)) {
-      debugPrintf("[so] %s: %s map failed dst=%p src=%p size=0x%zx rc=%08x\n",
-                  mod->name, executable ? "ldr:ro RX" : "svcMapMemory RW",
-                  dst, src, size, rc);
-      return rc;
+    for (size_t chunk = pg; chunk < end;) {
+      size_t chunk_end = end;
+      if (!executable && chunk_end - chunk > max_rw_pages)
+        chunk_end = chunk + max_rw_pages;
+      void *dst = (uint8_t *)mod->load_virtbase + chunk * 0x1000;
+      void *src = (uint8_t *)mod->load_base + chunk * 0x1000;
+      const size_t size = (chunk_end - chunk) * 0x1000;
+      debugLogNote("[so] map start: %s %s +0x%zx len=0x%zx dst=%p src=%p\n",
+                   mod->name, executable ? "RX" : "RW", chunk * 0x1000,
+                   size, dst, src);
+      const Result rc = executable
+        ? __nx_jit_map_code(dst, src, size)
+        : svcMapMemory(dst, src, size);
+      if (R_FAILED(rc)) {
+        debugLogNote("[so] %s: %s map failed dst=%p src=%p size=0x%zx rc=%08x\n",
+                     mod->name, executable ? "ldr:ro RX" : "svcMapMemory RW",
+                     dst, src, size, rc);
+        fatal_error("Switch 2 %s map failed: %s +0x%zx len 0x%zx rc %08x",
+                    executable ? "RX" : "RW", mod->name,
+                    chunk * 0x1000, size, rc);
+      }
+      debugLogNote("[so] map complete: %s %s +0x%zx\n",
+                   mod->name, executable ? "RX" : "RW", chunk * 0x1000);
+      chunk = chunk_end;
     }
     pg = end;
   }
@@ -227,7 +273,10 @@ void so_finalize(so_module *mod) {
 #ifdef __SWITCH2__
   // The game-role policy denies process-code syscalls to the app, so kaiHEN's
   // ldr:ro service maps executable runs and svcMapMemory maps writable runs.
+  debugLogNote("[so] finalize mapping: %s base=%p size=0x%zx\n",
+               mod->name, mod->load_virtbase, mod->load_size);
   rc = nx2_map_image(mod, is_x_page);
+  debugLogNote("[so] finalize mapping complete: %s\n", mod->name);
   if (R_FAILED(rc)) fatal_error("Error: Switch 2 image mapping failed for %s:\n%08x", mod->name, rc);
 #else
   rc = svcMapProcessCodeMemory(envGetOwnProcessHandle(), (u64)mod->load_virtbase, (u64)mod->load_base, mod->load_size);
@@ -272,27 +321,35 @@ int so_load(so_module *mod, const char *filename, void *base, size_t max_size) {
   memset(mod, 0, sizeof(*mod));
   strncpy(mod->name, filename, sizeof(mod->name) - 1);
 
+  debugLogNote("[so] opening %s\n", filename);
   FILE *fd = fopen(filename, "rb");
-  if (fd == NULL)
+  if (fd == NULL) {
+    debugLogNote("[so] fopen failed: %s\n", filename);
     return -1;
+  }
 
   fseek(fd, 0, SEEK_END);
   mod->so_size = ftell(fd);
   fseek(fd, 0, SEEK_SET);
+  debugLogNote("[so] file size: %s 0x%zx\n", filename, mod->so_size);
 
   mod->so_base = malloc(mod->so_size);
   if (!mod->so_base) {
+    debugLogNote("[so] source allocation failed: %s size=0x%zx\n",
+                 filename, mod->so_size);
     fclose(fd);
     return -2;
   }
 
   fread(mod->so_base, mod->so_size, 1, fd);
   fclose(fd);
+  debugLogNote("[so] file read: %s src=%p\n", filename, mod->so_base);
 
   if (memcmp(mod->so_base, ELFMAG, SELFMAG) != 0) {
     res = -1;
     goto err_free_so;
   }
+  debugLogNote("[so] ELF header valid: %s\n", filename);
 
   mod->elf_hdr = (Elf64_Ehdr *)mod->so_base;
   mod->prog_hdr = (Elf64_Phdr *)((uintptr_t)mod->so_base + mod->elf_hdr->e_phoff);
@@ -321,6 +378,7 @@ int so_load(so_module *mod, const char *filename, void *base, size_t max_size) {
 
   // align total size to page size
   mod->load_size = ALIGN_MEM(mod->load_size, 0x1000);
+  debugLogNote("[so] image size: %s 0x%zx\n", filename, mod->load_size);
   if (mod->load_size > max_size) {
     res = -3;
     goto err_free_so;
@@ -329,26 +387,41 @@ int so_load(so_module *mod, const char *filename, void *base, size_t max_size) {
   mod->load_base = base;
   if (!mod->load_base) goto err_free_so;
   memset(mod->load_base, 0, mod->load_size);
+  debugLogNote("[so] image staging buffer ready: %s base=%p size=0x%zx\n",
+               filename, mod->load_base, mod->load_size);
 
   // reserve virtual memory space for the entire LOAD zone
+  debugLogNote("[so] reserving stack image range: %s size=0x%zx\n",
+               filename, mod->load_size);
   virtmemLock();
 #ifdef __SWITCH2__
   /* svcMapMemory only accepts destinations in the stack region. Keep the
    * whole module there so its writable pages can be mapped alongside the RX
-   * pages that kaiHEN maps through ldr:ro. */
+   * pages that kaiHEN maps through ldr:ro. libnx's finder may not return a
+   * sufficiently large span after the overcommit windows are reserved, so
+   * fall back to scanning the remaining unmapped stack-region ranges. */
   mod->load_virtbase = virtmemFindStack(mod->load_size, 0x1000);
-#else
-  mod->load_virtbase = virtmemFindCodeMemory(mod->load_size, 0x1000);
-#endif
   if (mod->load_virtbase)
     mod->load_memrv = virtmemAddReservation(mod->load_virtbase, mod->load_size);
+  if (!mod->load_virtbase || !mod->load_memrv) {
+    mod->load_virtbase = nx2_find_stack_reservation(mod->load_size, &mod->load_memrv);
+  }
+#else
+  mod->load_virtbase = virtmemFindCodeMemory(mod->load_size, 0x1000);
+  if (mod->load_virtbase)
+    mod->load_memrv = virtmemAddReservation(mod->load_virtbase, mod->load_size);
+#endif
   virtmemUnlock();
   if (!mod->load_virtbase || !mod->load_memrv) {
+    debugLogNote("[so] stack image reservation failed: %s size=0x%zx\n",
+                 filename, mod->load_size);
     debugPrintf("so_load: %s could not reserve %zu bytes of virtual memory\n",
                 filename, mod->load_size);
     res = -5;
     goto err_free_so;
   }
+  debugLogNote("[so] stack image reserved: %s base=%p\n",
+               filename, mod->load_virtbase);
 
   // copy segments to where they belong, then fix up the runtime phdrs to
   // point into the virtual address space
@@ -361,6 +434,7 @@ int so_load(so_module *mod, const char *filename, void *base, size_t max_size) {
     }
     p->p_vaddr += (Elf64_Addr)mod->load_virtbase;
   }
+  debugLogNote("[so] PT_LOAD segments staged: %s\n", filename);
 
   mod->syms = NULL;
   mod->dynstrtab = NULL;
@@ -379,6 +453,7 @@ int so_load(so_module *mod, const char *filename, void *base, size_t max_size) {
     res = -2;
     goto err_free_load;
   }
+  debugLogNote("[so] symbols ready: %s count=%d\n", filename, mod->num_syms);
 
   // register in the global module list (append, load order matters for resolution)
   mod->next = NULL;
@@ -390,6 +465,8 @@ int so_load(so_module *mod, const char *filename, void *base, size_t max_size) {
     m->next = mod;
   }
 
+  debugLogNote("[so] loaded: %s base=%p size=0x%zx\n",
+               filename, mod->load_virtbase, mod->load_size);
   return 0;
 
 err_free_load:

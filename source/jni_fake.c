@@ -552,10 +552,6 @@ static juint mov_int(const FakeID *id, va_list va) {
 
 // --- MyNativeActivity / general activity ------------------------------------
 
-// the in-archive base name the engine appends ".android.mvgl" to. "10007" is
-// the APK versionCode, matching the shipped main.10007.android.mvgl.
-#define MAIN_OBB_BASE "main.10007"
-
 static const char *lang_code(void) {
   // PvZ Fusion ships Simplified Chinese + English; everything else -> English.
   // NOTE: if the game expects a different token than "zh"/"en" (e.g. "zh-CN"),
@@ -1042,7 +1038,46 @@ void jni_approx_summary(const char *why) {
 #endif
 }
 
+/* Unity 6 reads bin/Data/boot.config through Java during initJni:
+ *   AssetManager.open(name) -> new Scanner(stream).useDelimiter("\\A").next()
+ * Those calls arrive through the generic Object path, so serve the file text
+ * here. */
+static char *g_java_text;
+
+static void java_text_load(const char *name) {
+  free(g_java_text);
+  g_java_text = NULL;
+  if (!name || !*name) return;
+  while (*name == '/') name++;
+  char path[512];
+  snprintf(path, sizeof path, "%s/assets/%s", DATA_ROOT, name);
+  FILE *fp = fopen(path, "rb");
+  if (!fp) {
+    debugLogNote("[jni] AssetManager.open(%s) -> MISSING [%s]\n", name, path);
+    return;
+  }
+  fseek(fp, 0, SEEK_END);
+  long len = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  if (len < 0) len = 0;
+  g_java_text = malloc((size_t)len + 1);
+  if (g_java_text) {
+    size_t got = fread(g_java_text, 1, (size_t)len, fp);
+    g_java_text[got] = 0;
+    debugLogNote("[jni] AssetManager.open(%s) -> %zu bytes\n", name, got);
+  }
+  fclose(fp);
+}
+
 static void *act_object(const FakeID *id, va_list va) {
+  if (!strcmp(id->name, "open") && sig_returns(id->sig, "Ljava/io/InputStream;")) {
+    java_text_load(first_string_arg(id->sig, va));
+    return g_java_text ? jni_make_object("java/io/InputStream") : NULL;
+  }
+  if (!strcmp(id->name, "useDelimiter") && g_java_text)
+    return jni_make_object("java/util/Scanner");
+  if (!strcmp(id->name, "next") && sig_returns(id->sig, "Ljava/lang/String;") && g_java_text)
+    return jni_make_string(g_java_text);
   if (g_kbd_trace) { g_kbd_trace--;
     debugPrintf("[kbd] after-kbd obj call: %s.%s sig=%s\n",
                 id->cls ? id->cls : "?", id->name ? id->name : "?",
@@ -1115,20 +1150,33 @@ static void *act_object(const FakeID *id, va_list va) {
     return get_asset_manager_obj();
   if (name_has(id->name, "ClassLoader") || sig_returns(id->sig, "Ljava/lang/ClassLoader;"))
     return get_classloader_obj();
-  if (sig_returns(id->sig, "Ljava/lang/Class;"))
+  if (sig_returns(id->sig, "Ljava/lang/Class;")) {
+    /* Unity 6 resolves Android classes with Class.forName/ClassLoader.loadClass
+     * instead of FindClass. Return the requested class so field and method IDs
+     * keep their real owner (Build.VERSION.SDK_INT, DisplayMetrics, ...). */
+    if (!strcmp(id->name, "forName") || !strcmp(id->name, "loadClass")) {
+      const char *s = first_string_arg(id->sig, va);
+      if (s && *s) {
+        char cn[96];
+        size_t i = 0;
+        for (; s[i] && i < sizeof cn - 1; i++) cn[i] = s[i] == '.' ? '/' : s[i];
+        cn[i] = 0;
+        return intern_class(cn);
+      }
+    }
     return intern_class("java/lang/Object");
+  }
   // version / package / device / storage strings
-  if (name_has(id->name, "VersionName")) return jni_make_string("2.1.6");
+  if (name_has(id->name, "VersionName")) return jni_make_string(GAME_VERSION_NAME);
   if (name_has(id->name, "PackageName")) return jni_make_string(GAME_PACKAGE);
   if (name_has(id->name, "DeviceModel")) return jni_make_string("Switch");
-  // archive name getters: the engine builds "<dir>/<name>.android.mvgl" for 5
-  // slots (main + patch + 3 asset packs). We map them to the 5 shipped archives
-  // (main.10007 + the four CRDB media DBs) so all of them mount.
-  if (name_has(id->name, "ObbMainFileName"))  return jni_make_string(MAIN_OBB_BASE);
-  if (name_has(id->name, "ObbPatchFileName")) return jni_make_string("CRDBbgm");
-  if (name_has(id->name, "AssetPack1"))       return jni_make_string("CRDBvoice");
-  if (name_has(id->name, "AssetPack2"))       return jni_make_string("CRDBse");
-  if (name_has(id->name, "AssetPack3"))       return jni_make_string("CRDBmov");
+  // The 2.2.16218 profile mounts its OBB/CRDB archives; 4.8.27809 ships its
+  // Unity data in assets/ and reports empty external-pack names.
+  if (name_has(id->name, "ObbMainFileName"))  return jni_make_string(GAME_OBB_MAIN_BASE);
+  if (name_has(id->name, "ObbPatchFileName")) return jni_make_string(GAME_OBB_PATCH_BASE);
+  if (name_has(id->name, "AssetPack1"))       return jni_make_string(GAME_ASSET_PACK_1);
+  if (name_has(id->name, "AssetPack2"))       return jni_make_string(GAME_ASSET_PACK_2);
+  if (name_has(id->name, "AssetPack3"))       return jni_make_string(GAME_ASSET_PACK_3);
   if (name_has(id->name, "getProperty"))
     return getproperty_value(jni_string_utf(va_arg(va, void *)));
   if (name_has(id->name, "Language") || name_has(id->name, "language"))
@@ -1354,6 +1402,11 @@ static void *act_object(const FakeID *id, va_list va) {
 }
 
 static juint act_int(const FakeID *id, va_list va) {
+  if (!strcmp(id->name, "hasNext") && g_java_text) return 1;
+  /* MetalBridge.PortBridge.ReadHostSettings copies this straight into
+   * Application.targetFrameRate (and sets vSyncCount = fps < 61). 0 made
+   * Unity fall back to its 30 fps mobile default. */
+  if (!strcmp(id->name, "targetFrameRate")) return (juint)config.target_fps;
   if (name_has(id->cls, "Handler") && name_has(id->name, "post")) {   /* post/postDelayed(Runnable) */
     post_runnable(va_arg(va, void *)); return 1;
   }
@@ -2008,7 +2061,12 @@ static void *j_NewObjectA        (void *e, void *cls, void *mid, const void *a){
 
 // --- strings ----------------------------------------------------------------
 
-static void *j_NewStringUTF(void *env, const char *utf) { (void)env; return jni_make_string(utf); }
+static void *j_NewStringUTF(void *env, const char *utf) {
+  (void)env;
+  if (debugLogWriteThroughActive())
+    debugPrintf("[jni] NewStringUTF \"%.300s\"\n", utf ? utf : "(null)");
+  return jni_make_string(utf);
+}
 static void *j_NewString(void *env, const uint16_t *u, int len) {
   (void)env;
   if (!u || len < 0) return jni_make_string("");
@@ -2342,11 +2400,7 @@ static void j_SetPriArrayRegion(void *env, void *arr, int start, int len, const 
 // metrics. Route every field read through a name-based dispatcher. fid is the
 // FakeID GetFieldID handed back, so cls/name/sig are all available.
 //
-// Placeholders marked CHECK are safe defaults, not the shipped values; the game
-// never verifies them against anything but a stubbed RemoteConfig, so exact
-// numbers don't gate boot. Easy to correct once known.
-#define APP_VERSION_NAME "2.1.6"   /* CHECK: real jp.kiteretsu.zookeeper_dx versionName */
-#define APP_VERSION_CODE 45        /* real value from split_config arm64 manifest */
+// Android API level reported by the fake device info.
 #define NX_SDK_INT       33        /* Android 13 -- high enough to pass any minSdk gate  */
 
 static int fld_is(const FakeID *id, const char *cls_sub, const char *name) {
@@ -2376,7 +2430,7 @@ static void *field_object(const FakeID *id) {
     return jni_make_string(t ? t : "");
   }
   // PackageInfo / ApplicationInfo version string
-  if (!strcmp(n, "versionName")) return jni_make_string(APP_VERSION_NAME);
+  if (!strcmp(n, "versionName")) return jni_make_string(GAME_VERSION_NAME);
   // UnityPlayer statics: currentActivity is THE Activity -- null here NPEs every
   // UnityPlayer.currentActivity.getXxx() in managed code, so hand back a live
   // (opaque) Activity that our method dispatch then services.
@@ -2429,14 +2483,14 @@ static void *field_object(const FakeID *id) {
     if (!strcmp(n, "ID"))           return jni_make_string("REL");
     if (!strcmp(n, "TYPE"))         return jni_make_string("user");
     if (!strcmp(n, "TAGS"))         return jni_make_string("release-keys");
-    if (!strcmp(n, "FINGERPRINT"))  return jni_make_string("Nintendo/Switch/Switch:13/REL/10007:user/release-keys");
+    if (!strcmp(n, "FINGERPRINT"))  return jni_make_string(GAME_BUILD_FINGERPRINT);
     if (!strcmp(n, "BOOTLOADER"))   return jni_make_string("unknown");
     if (!strcmp(n, "HOST"))         return jni_make_string("localhost");
     if (!strcmp(n, "USER"))         return jni_make_string("nx");
     if (!strcmp(n, "SERIAL"))       return jni_make_string("unknown");
     if (!strcmp(n, "RELEASE"))      return jni_make_string("13");        /* Build.VERSION.* */
     if (!strcmp(n, "CODENAME"))     return jni_make_string("REL");
-    if (!strcmp(n, "INCREMENTAL"))  return jni_make_string("10007");
+    if (!strcmp(n, "INCREMENTAL"))  return jni_make_string(GAME_VERSION_CODE_STR);
     if (!strcmp(n, "SECURITY_PATCH")) return jni_make_string("2023-01-01");
     if (!strcmp(n, "BASE_OS"))      return jni_make_string("");
   }
@@ -2451,7 +2505,7 @@ static juint field_int(const FakeID *id) {
   { const int sl = field_slot(id);      /* a write wins over the default */
     if (sl >= 0 && g_field_kind[sl] == FLD_WORD) return (juint)g_field_w[sl]; }
   if (!strcmp(n, "what") && name_has(c, "Message")) return (juint)g_msg_what;
-  if (!strcmp(n, "versionCode")) return APP_VERSION_CODE;
+  if (!strcmp(n, "versionCode")) return GAME_VERSION_CODE;
   // UnityPlayer integer statics
   if (name_has(c, "unity3d/player/UnityPlayer")) {
     if (!strcmp(n, "SDK_INT"))     return NX_SDK_INT;
