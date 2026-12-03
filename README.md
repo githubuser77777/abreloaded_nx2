@@ -11,7 +11,7 @@ An unofficial Nintendo Switch wrapper for the Android version of
 
 [![Switch](https://img.shields.io/badge/nintendo_switch_2-homebrew-crimson?style=for-the-badge)](#)
 [![Version](https://img.shields.io/badge/Version-1.0.2-4C8BF5?style=for-the-badge)](https://github.com/githubuser77777/abreloaded_nx2/releases/latest)
-[![Unity](https://img.shields.io/badge/Unity-2022.3.7f1-222C37?style=for-the-badge&logo=unity&logoColor=white)](#)
+[![Unity](https://img.shields.io/badge/Unity-2022.3.7f1%20%7C%206000.0.77f1-222C37?style=for-the-badge&logo=unity&logoColor=white)](#)
 
 </div>
 
@@ -23,8 +23,8 @@ An unofficial Nintendo Switch wrapper for the Android version of
 **Angry Birds Reloaded** on Nintendo Switch. It recreates the Android and JNI
 services expected by the game under Horizon OS.
 
-This release targets **Angry Birds Reloaded 2.2.16218**, built with
-**Unity 2022.3.7f1**, IL2CPP and ARM64.
+The loader has separate profiles for **Angry Birds Reloaded 2.2.16218**
+(Unity 2022.3.7f1) and **4.8.27809** (Unity 6000.0.77f1), both IL2CPP/ARM64.
 
 The repository does not include the game, APK, libraries or assets. You must
 provide your own legally obtained copy.
@@ -111,11 +111,33 @@ To install a particular ounce-devkit release, pass its version to the installer
 
 ### 3. Build for Nintendo Switch
 
-From the `abreloaded_nx2` repository root, build the default Switch 1 NRO:
+From the `abreloaded_nx2` repository root, build the default Switch 1 NRO for
+version 2.2.16218:
 
 ```bash
 make -j"$(nproc)"
 ```
+
+For version 4.8.27809, select the matching profile:
+
+```bash
+make clean
+make ABR_VERSION=4.8.27809 -j"$(nproc)"
+```
+
+That profile corresponds to package `com.metalbridge.angrybirds42` and Unity
+`6000.0.77f1`.
+
+For Switch 2, add the same profile selector to the Switch 2 command:
+
+```bash
+make clean
+make SWITCH2=1 ABR_VERSION=4.8.27809 -j"$(nproc)"
+```
+
+Always run `make clean` when switching profiles. Copy the three native
+libraries and complete `assets/` directory from the same APK version as the
+selected build; do not mix files between releases.
 
 The output is `abreloaded_nx.nro` in the repository root. To rebuild after
 changing target settings, clean first:
@@ -195,8 +217,11 @@ Gameplay, assets, audio, cutscenes, touchscreen input and controller cursor
 input are working. Startup and scene transitions can still take longer than on
 the original platforms.
 
-The wrapper is built specifically for game version **2.2.16218**. Libraries
-from another release may require different patches and are not supported.
+The 2.2.16218 profile is the established runtime target. The 4.8.27809 profile
+includes the Unity 6 allocator patches, package/version reporting and additional
+import resolvers. Its GC bridge offsets are statically derived, but the profile
+has not been runtime-tested on Switch. Android Choreographer frame callbacks
+remain stubbed, so gameplay compatibility is not yet established.
 
 ---
 

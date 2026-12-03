@@ -16,9 +16,11 @@
 
 #define CONFIG_VARS \
   CONFIG_VAR_INT(handheld_res); \
-  CONFIG_VAR_INT(docked_res);
+  CONFIG_VAR_INT(docked_res); \
+  CONFIG_VAR_INT(target_fps);
 Config config;
 static int config_needs_rewrite = 0;
+static int config_seen_target_fps = 0;
 
 // actual screen size in use right now. Fruit Ninja Classic + is LANDSCAPE -> 1280x720.
 int screen_width = 1280;
@@ -45,6 +47,7 @@ static inline void parse_var(const char *name, const char *value) {
   #define CONFIG_VAR_INT(var) if (!strcmp(name, #var)) { config.var = atoi(value); return; }
   #define CONFIG_VAR_FLOAT(var) if (!strcmp(name, #var)) { config.var = atof(value); return; }
   #define CONFIG_VAR_STR(var) if (!strcmp(name, #var)) { strlcpy(config.var, value, sizeof(config.var)); return; }
+  if (!strcmp(name, "target_fps")) config_seen_target_fps = 1;
   CONFIG_VARS
   #undef CONFIG_VAR_INT
   #undef CONFIG_VAR_FLOAT
@@ -56,9 +59,11 @@ int read_config(const char *file) {
 
   memset(&config, 0, sizeof(Config));
   config_needs_rewrite = 0;
+  config_seen_target_fps = 0;
   // Defaults match each mode's native panel.
   config.handheld_res = 720;
   config.docked_res   = 1080;
+  config.target_fps   = 60;
 
   FILE *f = fopen(file, "r");
   if (f == NULL)
@@ -88,14 +93,20 @@ int read_config(const char *file) {
 
   fclose(f);
 
-  // Anything out of range falls back to the default. Only 720 and 1080 are
-  // meaningful: they are the two panel heights the compositor scales between.
+  // Anything out of range falls back to the default. 1440 and 2160 are
+  // docked-only: the handheld panel is 1080p at most.
   if (config.handheld_res != 720 && config.handheld_res != 1080) {
     config.handheld_res = 720;  config_needs_rewrite = 1;
   }
-  if (config.docked_res != 720 && config.docked_res != 1080) {
+  if (config.docked_res != 720 && config.docked_res != 1080 &&
+      config.docked_res != 1440 && config.docked_res != 2160) {
     config.docked_res = 1080;   config_needs_rewrite = 1;
   }
+  /* The panel refreshes at 60 Hz, so a higher target only drops frames. */
+  if (config.target_fps != 30 && config.target_fps != 60) {
+    config.target_fps = 60;     config_needs_rewrite = 1;
+  }
+  if (!config_seen_target_fps) config_needs_rewrite = 1;   /* document the new key */
 
   return config_needs_rewrite ? 1 : 0;
 }
@@ -109,17 +120,23 @@ int write_config(const char *file) {
     "# abreloaded_nx configuration -- lines are \"name value\"; # starts a comment\n"
     "#\n"
     "# handheld_res -- render height in handheld mode:  720 [default] or 1080\n"
-    "# docked_res   -- render height when docked:       720 or 1080 [default]\n"
+    "# docked_res   -- render height when docked:       720, 1080 [default],\n"
+    "#                                                  1440 or 2160 (4K)\n"
     "#\n"
     "#                 Defaults match each mode's native panel. Both accept\n"
     "#                 either value: 1080 in handheld is supersampled down by\n"
     "#                 the compositor (sharper, costs GPU), 720 docked is\n"
-    "#                 upscaled (faster, softer).\n"
+    "#                 upscaled (faster, softer). 1440 and 2160 are docked\n"
+    "#                 only and cost GPU time and memory; if the display\n"
+    "#                 service refuses the size, the game falls back to 1080.\n"
     "#\n"
     "#                 The mode is read ONCE at launch and held for the session,\n"
     "#                 because the render size feeds the graphics surface and\n"
     "#                 cannot change under it. Dock BEFORE launching to get the\n"
     "#                 docked setting.\n"
+    "#\n"
+    "# target_fps   -- game frame-rate target:          30 or 60 [default]\n"
+    "#                 30 halves CPU/GPU load (cooler, longer battery).\n"
     "#\n"
     "# Anything out of range falls back to the default shown above.\n"
     "# In-game language always follows the Switch system language.\n"

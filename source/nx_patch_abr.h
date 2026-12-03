@@ -104,6 +104,32 @@
 
 typedef struct { uint32_t off, from, to; } NxPatchWord;
 
+#if ABR_TARGET_V4_8_27809
+/* Unity 6000.0.77f1 allocator regions: 256MB -> 64MB. Source words were
+ * checked against v4.8.27809 libunity.so at their ELF virtual addresses. */
+static const NxPatchWord ABR_PATCH_WORDS[] = {
+  { 0x777734, 0x12be0009, 0x12bf8009 },
+  { 0x777744, 0x92648d35, 0x92669535 },
+  { 0x778020, 0x52a20008, 0x52a08008 },
+  { 0x779918, 0x52a20009, 0x52a08009 },
+  { 0x77c370, 0x52a20009, 0x52a08009 },
+  { 0x77c82c, 0x12be000d, 0x12bf800d },
+  { 0x77c858, 0x92648d36, 0x92669536 },
+  { 0x77e838, 0xd35cdc33, 0xd35ad433 },
+  { 0x77e840, 0xd35cfd15, 0xd35afd15 },
+  { 0x77e8e4, 0x52a20008, 0x52a08008 },
+  { 0x77ec18, 0xd35cfc28, 0xd35afc28 },
+  { 0x77ec28, 0x92646c28, 0x92667428 },
+  { 0x77ec30, 0xd35c9c2a, 0xd35a942a },
+  { 0x77ec44, 0xd35cdc29, 0xd35ad429 },
+  { 0x77ec4c, 0xf2a2000b, 0xf2a0800b },
+  { 0x77ec90, 0xcb0a7108, 0xcb0a6908 },
+  { 0x77eca4, 0xd368fc28, 0xd366fc28 },
+  { 0x77ecb4, 0xd35c9c29, 0xd35a9429 },
+  { 0x780688, 0xd368fc28, 0xd366fc28 },
+  { 0x7806a0, 0xd35c9e89, 0xd35a9689 },
+};
+#else
 /* ---- 21 region-granularity sites (256MB -> 64MB) -------------------------
  * '=' : {from} is byte-identical to the corresponding Fruit Ninja table entry
  *       (independent confirmation across two builds of the same engine).      */
@@ -132,6 +158,7 @@ static const NxPatchWord ABR_PATCH_WORDS[] = {
   /* 21 = */ { 0x720e24, 0xd35c9e89, 0xd35a9689 },  /* MemoryManager::GetAllocatorContainingPtr  ubfx immr 28->26, width 12 kept */
   /* 22 = */ { 0x7213d8, 0x52a20000, 0x52a08000 },  /* AtomicPageAllocator::AllocatePage         movz 0x1000 -> 0x0400 */
 };
+#endif
 #define ABR_PATCH_WORDS_N ((int)(sizeof(ABR_PATCH_WORDS)/sizeof(ABR_PATCH_WORDS[0])))
 
 /* ---- branch forces: none located, and none needed for first boot --------- */
@@ -152,25 +179,22 @@ static const NxPatchWord ABR_BRANCH_FORCES[] = { { 0, 0, 0 } };  /* placeholder 
  */
 
 /* =========================================================================
- * PER-BINARY IL2CPP / ENGINE HACKS -- ALL DISABLED FOR THIS PORT
+ * PER-BINARY IL2CPP / ENGINE HACKS
  * =========================================================================
  * The Fruit Ninja Classic+ base this tree forked from carries a large set of
  * hard-won, BINARY-SPECIFIC patches: an il2cpp IsInst null-klass guard, a GC
  * liveness typeHierarchy guard, a TimeManager::Update hook, FMOD->OpenSL
  * output selection, splash-screen bypass sites, and preload-budget branches.
  *
- * Every one of those is an offset into FRUIT NINJA's libil2cpp.so /
- * libunity.so. Angry Birds Reloaded is a different game on a different Unity
- * revision (2022.3.7f1 vs 2022.3.0f1), so those offsets address ARBITRARY
- * instructions here. Applying them would corrupt unrelated code, and unlike
- * the allocator table there is no {from}-word verification on most of these
- * paths to catch it.
+ * The legacy profile has its independently verified game-specific hooks
+ * enabled. The 4.8.27809 profile disables old FMOD/results/preload hooks
+ * because their offsets have not been derived for Unity 6. Its GC bridge is
+ * separately derived below. Applying stale offsets could corrupt unrelated
+ * code, and unlike the allocator table there is no {from}-word verification
+ * on most of these paths to catch it.
  *
- * They are therefore all gated OFF, and the offsets are defined as 0 purely so
- * the tree compiles. Each one is a separate porting task: locate the site in
- * THIS binary, verify it, then flip its gate. Do not flip a gate without
- * re-deriving its offsets -- a zero offset that goes live patches the module
- * base.
+ * Unverified hooks remain gated OFF and their offsets are defined as 0 purely
+ * so the tree compiles. Do not enable one without re-deriving its offsets.
  *
  * The allocator table above is the ONE table that HAS been derived for this
  * game, and it is what a first boot needs.
@@ -184,8 +208,21 @@ static const NxPatchWord ABR_BRANCH_FORCES[] = { { 0, 0, 0 } };  /* placeholder 
 #define ABR_HAVE_FINISH_PROBE            0
 #define ABR_HAVE_FMOD_BUFFER_BYPASS      0
 #define ABR_HAVE_HIDE_PRESERVED_CONTENT  0
+#if ABR_TARGET_V4_8_27809
+#define ABR_HAVE_FMOD_OPENSL             0
+#define ABR_HAVE_OFFLINE_RESULT_BUTTONS  0
+#define ABR_HAVE_DEBUGGER_WAIT_BYPASS    1
+#define ABR_DEBUGGER_WAIT_STATE_RVA      0x00a73080u
+#define ABR_DEBUGGER_WAIT_STATE_WORD     0xb9404674u
+#define ABR_DEBUGGER_WAIT_BRANCH_WORD    0x35000214u
+#else
 #define ABR_HAVE_FMOD_OPENSL             1
 #define ABR_HAVE_OFFLINE_RESULT_BUTTONS  1
+#define ABR_HAVE_DEBUGGER_WAIT_BYPASS    0
+#define ABR_DEBUGGER_WAIT_STATE_RVA      0u
+#define ABR_DEBUGGER_WAIT_STATE_WORD     0u
+#define ABR_DEBUGGER_WAIT_BRANCH_WORD    0u
+#endif
 
 /* --- offsets: NOT DERIVED for this binary. Zero + gate off. --------------- */
 #define ABR_IL2CPP_ISINST_AND       0u
@@ -216,7 +253,11 @@ static const NxPatchWord ABR_BRANCH_FORCES[] = { { 0, 0, 0 } };  /* placeholder 
 #define ABR_TIME_THUNK_WORD         0u
 #define ABR_TIME_GETMANAGER         0u
 #define ABR_PACING_GETTER           0u
+#if ABR_TARGET_V4_8_27809
+#define ABR_FMOD_OUTPUT_SITE        0u
+#else
 #define ABR_FMOD_OUTPUT_SITE        0x00b432dcu
+#endif
 #define ABR_FMOD_BUFFER_SITE        0u
 #define ABR_RESULT_PREPARE_ENTRY    0x01123bb8u
 #define ABR_RESULT_SET_BUTTONS      0x01123c58u
@@ -239,7 +280,7 @@ static const NxPatchWord ABR_FMOD_WORDS[] = { { 0, 0, 0 } };
 #define ABR_FMOD_WORDS_NUM 0
 
 /* =========================================================================
- * OFFLINE AUDIO / RESULTS UI -- DERIVED FOR THIS GAME
+ * OFFLINE AUDIO / RESULTS UI -- DERIVED FOR THE 2.2.16218 PROFILE
  * =========================================================================
  * Audio:
  *   AudioManager::InitNormal is at libunity+0xb42f90.  Its output selection is
@@ -360,6 +401,21 @@ static const NxPatchWord ABR_FMOD_WORDS[] = { { 0, 0, 0 } };
  * (GC_threads, GC_stop_count, GC_retry_signals) are NOT derived, and that
  * model stays compiled out.
  * ========================================================================= */
+/* Unity 6000.0.77f1 references: suspend signal at 0x8485824 is passed to
+ * pthread_kill at 0x3755548 and defaults to 30 at 0x375585c; restart signal
+ * at 0x8485828 is passed at 0x37557b0 and defaults to 24 at 0x3755874. The
+ * gate at 0x8485820 is checked by the handler and initialized at 0x375596c.
+ * The semaphore at 0x86c7d70 is shared by sem_post, sem_wait and sem_init.
+ * The signal globals are in .data; the semaphore is in .bss. */
+#if ABR_TARGET_V4_8_27809
+#define GC_SUSPEND_SIG_OFF_FN     0x8485824u  /* .data; pthread_kill + default 30 */
+#define GC_RESTART_SIG_OFF_FN     0x8485828u  /* .data; pthread_kill + default 24 */
+#define GC_START_ACK_OFF_FN       0x8485820u  /* .data; GC signal-handler gate */
+#define GC_ACK_SEM_OFF_FN         0x86c7d70u  /* .bss; sem_post/wait/init */
+#define GC_THREADS_OFF_FN        0u
+#define GC_STOP_COUNT_OFF_FN     0u
+#define GC_RETRY_SIGNALS_OFF_FN  0u
+#else
 #define GC_SUSPEND_SIG_OFF_FN     0x24a650cu  /* .data  GC_sig_suspend        */
 #define GC_RESTART_SIG_OFF_FN     0x24a6510u  /* .data  GC_sig_thr_restart    */
 #define GC_START_ACK_OFF_FN       0x24a6508u  /* .data  2nd-ack gate          */
@@ -369,5 +425,6 @@ static const NxPatchWord ABR_FMOD_WORDS[] = { { 0, 0, 0 } };
 #define GC_THREADS_OFF_FN         0u
 #define GC_STOP_COUNT_OFF_FN      0u
 #define GC_RETRY_SIGNALS_OFF_FN   0u
+#endif
 
 #endif /* NX_PATCH_ABR_H */

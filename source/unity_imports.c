@@ -35,6 +35,7 @@ extern int  sem_getvalue_fake(void **s, int *val);  /* libc_shim.c */
 extern void ALooper_acquire();
 extern void ALooper_forThread();
 extern void ALooper_release();
+extern int ALooper_removeFd();
 extern void ALooper_wake();
 extern void ANativeWindow_acquire();
 extern void ANativeWindow_fromSurface();
@@ -52,6 +53,8 @@ extern void ASensor_getName();
 extern void ASensor_getResolution();
 extern void ASensor_getType();
 extern void ASensor_getVendor();
+extern long process_vm_readv_fake(long, const void *, unsigned long,
+                                  const void *, unsigned long, unsigned long);
 
 /* _ctype_ table: char-class flags indexed directly by byte value (modern
  * bionic style). Padded to 384 so (_ctype_+1)[255] style access stays in-bounds.
@@ -172,6 +175,7 @@ DynLibFunction unity_dynlib_functions[] = {
   { "ALooper_acquire", (uintptr_t)&ALooper_acquire },
   { "ALooper_forThread", (uintptr_t)&ALooper_forThread },
   { "ALooper_release", (uintptr_t)&ALooper_release },
+  { "ALooper_removeFd", (uintptr_t)&ALooper_removeFd },
   { "ALooper_wake", (uintptr_t)&ALooper_wake },
   { "ANativeWindow_acquire", (uintptr_t)&ANativeWindow_acquire },
   { "ANativeWindow_fromSurface", (uintptr_t)&ANativeWindow_fromSurface },
@@ -201,6 +205,7 @@ DynLibFunction unity_dynlib_functions[] = {
   { "atol", (uintptr_t)&atol },
   { "basename", (uintptr_t)&z_basename },
   { "bsearch", (uintptr_t)&bsearch },
+  { "cbrt", (uintptr_t)&cbrt },
   { "cbrtf", (uintptr_t)&cbrtf },
   { "clearerr", (uintptr_t)&clearerr },
   { "clock", (uintptr_t)&clock },
@@ -221,6 +226,7 @@ DynLibFunction unity_dynlib_functions[] = {
   { "eglSwapInterval", (uintptr_t)&eglSwapInterval },
   { "exit", (uintptr_t)&exit },
   { "exp", (uintptr_t)&exp },
+  { "exp2", (uintptr_t)&exp2 },
   { "exp2f", (uintptr_t)&exp2f },
   { "fdopen", (uintptr_t)&fdopen },
   { "flock", (uintptr_t)&z_stub0 },
@@ -270,6 +276,7 @@ DynLibFunction unity_dynlib_functions[] = {
   { "pthread_rwlock_init", (uintptr_t)&z_stub0 },
   { "pthread_setname_np", (uintptr_t)&z_pthread_setname_np },
   { "ptrace", (uintptr_t)&z_stub0 },
+  { "process_vm_readv", (uintptr_t)&process_vm_readv_fake },
   { "raise", (uintptr_t)&raise },
   { "recvmsg", (uintptr_t)&z_stub0 },
   { "scalbn", (uintptr_t)&scalbn },
@@ -294,6 +301,7 @@ DynLibFunction unity_dynlib_functions[] = {
   { "strdup", (uintptr_t)&strdup },
   { "strftime", (uintptr_t)&strftime },
   { "strlcpy", (uintptr_t)&strlcpy },
+  { "strncat", (uintptr_t)&strncat },
   { "strnlen", (uintptr_t)&strnlen },
   { "strspn", (uintptr_t)&strspn },
   { "strtok_r", (uintptr_t)&strtok_r },

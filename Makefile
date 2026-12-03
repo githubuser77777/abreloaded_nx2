@@ -1,6 +1,6 @@
 #---------------------------------------------------------------------------------
 # ANGRY BIRDS RELOADED -- Switch homebrew loader
-# (forked from the FRUIT NINJA CLASSIC+ port; Unity 2022.3.7f1 / IL2CPP, arm64)
+# (forked from the FRUIT NINJA CLASSIC+ port; Angry Birds Reloaded profiles)
 # Switch 1 requires switch-mesa and switch-libdrm_nouveau; Switch 2 uses
 # ounce-devkit/OunceVK. Both builds use switch-sdl2, switch-zlib and switch-libpng.
 #
@@ -39,6 +39,24 @@ endif
 CFLAGS  := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) \
            $(INCLUDE) -D__SWITCH__
 CFLAGS  += -DLOAD_ADDRESS=0xC0000000
+
+# Select the Android binary profile that matches the game files in the SD-card
+# folder. Keep the known 2.2.16218 build as the default.
+ABR_VERSION ?= 2.2.16218
+ifeq ($(ABR_VERSION),2.2.16218)
+CFLAGS += -DABR_TARGET_V4_8_27809=0
+else ifeq ($(ABR_VERSION),4.8.27809)
+CFLAGS += -DABR_TARGET_V4_8_27809=1
+else
+$(error Unsupported ABR_VERSION '$(ABR_VERSION)' (use 2.2.16218 or 4.8.27809))
+endif
+
+# DEBUG_LOG=0 builds the silent release NRO (no debug.log, no logging cost).
+# Changing it needs `make clean` first: objects do not track the define.
+ifneq ($(DEBUG_LOG),)
+CFLAGS += -DDEBUG_LOG=$(DEBUG_LOG)
+endif
+
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 ASFLAGS := -g $(ARCH)
 LDFLAGS  = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) \

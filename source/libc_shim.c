@@ -125,7 +125,7 @@ int __system_property_get_fake(const char *name, char *value) {
     else if (!strcmp(name, "ro.product.board"))            v = "nx";
     else if (!strcmp(name, "ro.hardware"))                 v = "nx";
     else if (!strcmp(name, "ro.board.platform"))           v = "nx";
-    else if (!strcmp(name, "ro.build.fingerprint"))        v = "Nintendo/Switch/Switch:13/REL/10007:user/release-keys";
+    else if (!strcmp(name, "ro.build.fingerprint"))        v = GAME_BUILD_FINGERPRINT;
     else if (!strcmp(name, "ro.build.characteristics"))    v = "default";
     else if (!strcmp(name, "ro.build.type"))               v = "user";
     else if (!strcmp(name, "ro.build.tags"))               v = "release-keys";
@@ -446,6 +446,15 @@ long syscall_fake(long number, ...) {
   return -1;
 }
 
+long process_vm_readv_fake(long pid, const void *local_iov, unsigned long local_iovcnt,
+                           const void *remote_iov, unsigned long remote_iovcnt,
+                           unsigned long flags) {
+  (void)flags;
+  return syscall_fake(ARM64_SYS_PROCESS_VM_READV, pid,
+                      (const struct nx_iovec *)local_iov, local_iovcnt,
+                      (const struct nx_iovec *)remote_iov, remote_iovcnt, flags);
+}
+
 void sincosf_fake(float x, float *s, float *c) { *s = sinf(x); *c = cosf(x); }
 int sched_get_priority_max_fake(int policy) { (void)policy; return 0; }
 int sched_get_priority_min_fake(int policy) { (void)policy; return 0; }
@@ -460,12 +469,26 @@ int __cxa_thread_atexit_impl_fake(void (*fn)(void *), void *arg, void *dso) { (v
 #define BIONIC_SC_NPROCESSORS_ONLN 97
 #define BIONIC_SC_PHYS_PAGES 98
 
+/* Cores this process may run on (popcount of its core mask). Unity sizes its
+ * job-worker pool from this; the old fixed 3 left half of a Switch 2's six
+ * application cores idle. */
+int nx_cpu_count(void) {
+  static int n;
+  if (n) return n;
+  u64 mask = 0;
+  int c = 0;
+  if (R_SUCCEEDED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
+    for (int i = 0; i < 8; i++) if (mask & (1ull << i)) c++;
+  n = c >= 1 ? c : 3;
+  return n;
+}
+
 long sysconf_fake(int name) {
   switch (name) {
     case BIONIC_SC_PAGESIZE:
     case BIONIC_SC_PAGE_SIZE: return 0x1000;
     case BIONIC_SC_NPROCESSORS_CONF:
-    case BIONIC_SC_NPROCESSORS_ONLN: return 3;
+    case BIONIC_SC_NPROCESSORS_ONLN: return nx_cpu_count();
     // Report 512 MB (matches synthetic /proc/meminfo MemTotal) to make Unity's
     // DynamicHeap reserve fewer 256MB regions; real backing (arena/OC) holds more.
     case BIONIC_SC_PHYS_PAGES: return (512ll * 1024 * 1024) / 0x1000;
@@ -560,10 +583,22 @@ static void mkdir_parents(const char *filepath) {
 // mkdir wrapper: create the full chain and treat "already exists" as success
 int rename_fake(const char *from, const char *to) {
   int r = rename(from ? from : "", to ? to : "");
-  static int _rn = 0;
-  if (_rn < 24) { _rn++;
+  /* POSIX rename replaces an existing file; the Switch's FAT/exFAT backend
+   * refuses instead. Save code that writes x.tmp and renames it over x (the
+   * v4.8 CloudKit bridge does this for every profile save) then fails from the
+   * second save on. Replace the destination file explicitly. Directories keep
+   * the backend's behaviour. */
+  if (r != 0 && from && to) {
+    struct stat sf, st;
+    if (stat(from, &sf) == 0 && S_ISREG(sf.st_mode) &&
+        stat(to, &st) == 0 && S_ISREG(st.st_mode) &&
+        unlink(to) == 0)
+      r = rename(from, to);
+  }
+  static int _rn = 0, _rf = 0;
+  if (r ? _rf++ < 64 : _rn++ < 24)
     debugPrintf("[dir] rename %s -> %s : %d%s\n", from ? from : "(null)",
-                to ? to : "(null)", r, r ? " *** FAILED ***" : ""); }
+                to ? to : "(null)", r, r ? " *** FAILED ***" : "");
   return r;
 }
 
@@ -1232,7 +1267,7 @@ static void arena_dontneed_range(void *addr, size_t len) {
 // heap-backed arena, so if OC setup fails the engine runs exactly as before.
 // Because decommits are never observed, the pool is a no-reclaim bump allocator.
 // ===========================================================================
-#define OC_NWIN 2
+#define OC_NWIN 8
 #define OC_NOSRC 0xFFFFFFFFu
 typedef struct {
   uint8_t  *base;               // window base (64MB-aligned)
@@ -1339,6 +1374,8 @@ static void *oc_alloc_locked(size_t len, size_t *got) {
  * precisely the ABBA deadlock round 32 removed. */
 static volatile int    oc_fail_kind;          /* 0 none, 1 pool dry, 2 map fail */
 static volatile size_t oc_fail_need, oc_fail_live, oc_fail_pool;
+static volatile uint32_t oc_fail_rc;
+static volatile uintptr_t oc_fail_dst, oc_fail_src;
 static volatile int    oc_note_pending;       /* 16 MB commit milestone         */
 static volatile size_t oc_note_live, oc_note_bump, oc_note_pool, oc_note_free;
 
@@ -1360,8 +1397,9 @@ static void oc_report_fail_unlocked(void) {
                  oc_fail_need, oc_fail_live, oc_fail_pool);
   else
     debugLogNote("[oc] svcMapMemory FAILED backing %zu pages "
-                 "(live %zu MB of %zu MB pool)\n",
-                 oc_fail_need, oc_fail_live, oc_fail_pool);
+                 "(rc=%08x dst=%p src=%p, live %zu MB of %zu MB pool)\n",
+                 oc_fail_need, oc_fail_rc, (void *)oc_fail_dst,
+                 (void *)oc_fail_src, oc_fail_live, oc_fail_pool);
 }
 
 /* Returns 1 if every requested page is now backed, 0 if the pool ran dry.
@@ -1403,11 +1441,18 @@ static int oc_commit_locked(void *addr, size_t len) {
     }
     void *dst = W->base + (first + i) * MMAP_PAGE;
     void *src = oc_pool + (size_t)srcpg * MMAP_PAGE;
+    /* A large memalign'd pool is only virtually reserved until touched.
+     * svcMapMemory needs resident heap pages, so materialize and zero the
+     * backing run before moving it into the stack-region window. */
+    memset(src, 0, run * MMAP_PAGE);
     Result rc = svcMapMemory(dst, src, (u64)run * MMAP_PAGE);
     if (R_FAILED(rc)) {
       oc_fail_kind = 2; oc_fail_need = run;
       oc_fail_live = (oc_live_pages * MMAP_PAGE) >> 20;
       oc_fail_pool = (oc_pool_pages * MMAP_PAGE) >> 20;
+      oc_fail_rc = (uint32_t)rc;
+      oc_fail_dst = (uintptr_t)dst;
+      oc_fail_src = (uintptr_t)src;
       if (srcpg != (uint32_t)oc_pool_bump) {   /* give the recycled page back */
         oc_pool_next[srcpg] = oc_pool_freehead; oc_pool_freehead = srcpg; oc_pool_freecnt++;
       }
@@ -1657,8 +1702,58 @@ static int   g_fb_n = 0;
 static size_t g_fb_bytes = 0;
 static Mutex g_fb_lock;
 
+/* Shared read-only file copies, keyed by path + range. */
+#define ROMAP_N 16
+static struct { void *p; size_t len; long off; unsigned refs; char path[192]; } g_romap[ROMAP_N];
+static Mutex g_romap_lock;
+
+static void *romap_acquire(const char *path, long off, size_t len) {
+  void *p = NULL;
+  mutexLock(&g_romap_lock);
+  for (int i = 0; i < ROMAP_N; i++)
+    if (g_romap[i].p && g_romap[i].off == off && g_romap[i].len == len &&
+        !strcmp(g_romap[i].path, path)) {
+      g_romap[i].refs++;
+      p = g_romap[i].p;
+      break;
+    }
+  mutexUnlock(&g_romap_lock);
+  return p;
+}
+
+static void romap_insert(const char *path, long off, size_t len, void *p) {
+  if (strlen(path) >= sizeof g_romap[0].path) return;
+  mutexLock(&g_romap_lock);
+  for (int i = 0; i < ROMAP_N; i++)
+    if (!g_romap[i].p) {
+      g_romap[i].p = p; g_romap[i].len = len; g_romap[i].off = off; g_romap[i].refs = 1;
+      strcpy(g_romap[i].path, path);
+      break;
+    }
+  mutexUnlock(&g_romap_lock);
+}
+
+/* Returns 1 while other users still hold the copy; 0 lets munmap free it. */
+static int romap_release(void *p) {
+  int keep = 0;
+  mutexLock(&g_romap_lock);
+  for (int i = 0; i < ROMAP_N; i++)
+    if (g_romap[i].p == p) {
+      if (g_romap[i].refs > 1) { g_romap[i].refs--; keep = 1; }
+      else g_romap[i].p = NULL;
+      break;
+    }
+  mutexUnlock(&g_romap_lock);
+  return keep;
+}
+
 static void *mmap_fallback(size_t length, int flags, int fd, long offset) {
-  void *q = memalign(MMAP_PAGE, length);
+  /* Big anonymous reservations are Unity allocator regions: it over-maps and
+   * trims to a 64 MB-aligned block. Hand back an aligned block so only the
+   * tail is trimmed. */
+  const size_t align = ((flags & BIONIC_MAP_ANONYMOUS) && length >= MMAP_BIG_THRESH)
+                       ? MMAP_ARENA_ALIGN : MMAP_PAGE;
+  void *q = memalign(align, length);
   if (!q) return NULL;
   long got = 0;
   if (flags & BIONIC_MAP_ANONYMOUS) {
@@ -1682,17 +1777,31 @@ static void *mmap_fallback(size_t length, int flags, int fd, long offset) {
   return q;
 }
 
-// returns 1 and frees if addr was a fallback allocation
-static int mmap_fallback_free(void *addr) {
+/* Returns 1 if [addr, addr+len) lies in a fallback allocation. The block is
+ * freed only when one munmap covers all of it: Unity trims its over-mapped
+ * allocator regions, and freeing the whole block on a head or tail trim handed
+ * the region Unity kept to the next mmap (two allocators in one range).
+ * A tail trim shrinks the block in place (newlib realloc never moves a block
+ * it shrinks), returning the trimmed pages to the heap: Unity keeps 64 MB of
+ * each 127 MB region reservation, so this halves the RAM each one costs. */
+static int mmap_fallback_free(void *addr, size_t len) {
   mutexLock(&g_fb_lock);
   for (int i = 0; i < g_fb_n; i++) {
-    if (g_fb[i].ptr == addr) {
-      free(addr);
+    uint8_t *b = (uint8_t *)g_fb[i].ptr;
+    if ((uint8_t *)addr < b || (uint8_t *)addr >= b + g_fb[i].len) continue;
+    if ((uint8_t *)addr == b && len >= g_fb[i].len) {
+      free(b);
       g_fb_bytes -= g_fb[i].len;
       g_fb[i] = g_fb[--g_fb_n];
-      mutexUnlock(&g_fb_lock);
-      return 1;
+    } else if ((uint8_t *)addr > b && (uint8_t *)addr + len >= b + g_fb[i].len) {
+      const size_t keep = (size_t)((uint8_t *)addr - b);
+      if (realloc(b, keep) == b) {
+        g_fb_bytes -= g_fb[i].len - keep;
+        g_fb[i].len = keep;
+      }
     }
+    mutexUnlock(&g_fb_lock);
+    return 1;
   }
   mutexUnlock(&g_fb_lock);
   return 0;
@@ -1836,6 +1945,28 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
                 (unsigned)(length >> 20));
   }
 
+  /* File-backed maps go straight to newlib. Unity 6 maps libunity.so and
+   * libil2cpp.so read-only while resolving symbols (~340 MB per scene load in
+   * the r31 log); leaving those in the 64 MB-granular arena starved it of the
+   * aligned regions Unity's allocators need. A file map needs no alignment. */
+  if (!(flags & BIONIC_MAP_ANONYMOUS) && fd >= 0) {
+    /* Read-only maps of the same file range share one copy. Unity maps both
+     * engine libraries for every managed-exception stack trace; on Android
+     * that is page cache, here it is RAM, and the copies grew to 839 MB in
+     * one r36 session. */
+    const char *fp = (prot & BIONIC_PROT_WRITE) ? NULL : fdpath_get(fd);
+    if (fp && fp[0] && fp[0] != '?') {
+      void *hit = romap_acquire(fp, offset, length);
+      if (hit) return hit;
+    }
+    void *q = mmap_fallback(length, flags, fd, offset);
+    if (q) {
+      if (fp && fp[0] && fp[0] != '?') romap_insert(fp, offset, length, q);
+      fbmap_track(q, length, prot, flags, fd, offset);
+      return q;
+    }
+  }
+
   size_t reserved = 0;
   mutexLock(&g_mmap_lock);
   mmap_arena_init_locked();
@@ -1879,6 +2010,16 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
     }
     debugPrintf("[mmap] arena FULL and newlib fallback FAILED for %u MB (out of RAM)\n",
                 (unsigned)(length >> 20));
+    {
+      extern char *fake_heap_end;
+      const struct mallinfo mi = mallinfo();
+      debugLogNote("[mmap] newlib heap: arena=%u MB in-use=%u MB free=%u MB "
+                   "(largest unsplit top=%u MB), sbrk headroom=%u MB, fallback live=%u MB\n",
+                   (unsigned)(mi.arena >> 20), (unsigned)(mi.uordblks >> 20),
+                   (unsigned)(mi.fordblks >> 20), (unsigned)(mi.keepcost >> 20),
+                   (unsigned)((size_t)(fake_heap_end - (char *)sbrk(0)) >> 20),
+                   (unsigned)(g_fb_bytes >> 20));
+    }
     errno = ENOMEM; return (void *)-1;
   }
 
@@ -1937,7 +2078,8 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
 
 int munmap_fake(void *addr, size_t length) {
   fbmap_flush(addr, 1);   /* MUST run before the memory is released */
-  if (mmap_fallback_free(addr)) return 0;   // newlib fallback allocation
+  if (romap_release(addr)) return 0;        // shared read-only file copy still in use
+  if (mmap_fallback_free(addr, length)) return 0;   // newlib fallback allocation
   if (oc_contains(addr)) {                   // stack-region OC reservation
     mutexLock(&g_mmap_lock);
     oc_free_locked(addr, length);
@@ -2029,16 +2171,27 @@ static const char *synthetic_proc(const char *path) {
            "Cached:               0 kB\n"
            "SwapTotal:            0 kB\n"
            "SwapFree:             0 kB\n";
-  if (!strcmp(path, "/proc/cpuinfo"))
-    return "processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\n"
-           "Features\t: fp asimd aes pmull sha1 sha2 crc32\n"
-           "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x1\n"
-           "CPU part\t: 0xd07\nCPU revision\t: 1\n";
+  if (!strcmp(path, "/proc/cpuinfo")) {
+    static char cpuinfo[512];
+    if (!cpuinfo[0]) {
+      int o = 0;
+      for (int i = 0; i < nx_cpu_count(); i++)
+        o += snprintf(cpuinfo + o, sizeof cpuinfo - o, "processor\t: %d\n", i);
+      snprintf(cpuinfo + o, sizeof cpuinfo - o,
+               "Features\t: fp asimd aes pmull sha1 sha2 crc32\n"
+               "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x1\n"
+               "CPU part\t: 0xd07\nCPU revision\t: 1\n");
+    }
+    return cpuinfo;
+  }
   if (strstr(path, "cpu_capacity")) return "1024\n";
   if (strstr(path, "cpuinfo_max_freq") || strstr(path, "scaling_max_freq")) return "1785000\n";
   if (strstr(path, "cpuinfo_min_freq") || strstr(path, "scaling_min_freq")) return "1020000\n";
-  if (strstr(path, "/cpu/possible") || strstr(path, "/cpu/present") || strstr(path, "/cpu/online"))
-    return "0-2\n";
+  if (strstr(path, "/cpu/possible") || strstr(path, "/cpu/present") || strstr(path, "/cpu/online")) {
+    static char range[16];
+    if (!range[0]) snprintf(range, sizeof range, "0-%d\n", nx_cpu_count() - 1);
+    return range;
+  }
   if (!strncmp(path, "/proc/", 6) || !strncmp(path, "/sys/", 5)) return ""; // empty for the rest
   return NULL;
 }
@@ -2443,6 +2596,18 @@ void *dlsym_fake(void *handle, const char *symbol) {
   /* 1) a real export from a loaded module (il2cpp/unity/main) */
   void *p = so_resolve_external(symbol);
   if (p) return p;
+#ifdef __SWITCH2__
+  /* Vulkan for Unity's libvulkan.so: OunceVK behind an Android-surface shim. */
+  if (!strncmp(symbol, "vk", 2)) {
+    extern void *nx_vk_dlsym(const char *name);
+    return nx_vk_dlsym(symbol);
+  }
+#endif
+  /* AAudio for Unity 6's FMOD (libaaudio.so), backed by SDL audio. */
+  if (!strncmp(symbol, "AAudio", 6)) {
+    extern void *nx_aaudio_dlsym(const char *name);
+    return nx_aaudio_dlsym(symbol);
+  }
   /* 2) one of our libc/GLES/EGL shims (the engine dlopen()s libGLESv2.so etc.
    *    and dlsym()s glGetString/glGetIntegerv, which are shims, not exports) */
   uintptr_t shim = dynlib_find_export(symbol);

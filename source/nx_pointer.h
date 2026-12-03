@@ -101,6 +101,13 @@ int  nxp_poll(NxpEvent *out, int max);
  * the cursor lands on top of the finished frame. Saves/restores all GL state. */
 void nxp_draw(void);
 
+/* CPU cursor for hosts without a GL context (Vulkan): RGBA8 rows, size and
+ * hotspot in render pixels; id is 0 (pointer) or 1 (grab). Returns 0 if no
+ * cursor image is available. Builds lazily on first call. */
+typedef struct { const uint8_t *rgba; int w, h; float hot_x, hot_y; int id; } NxpCursorImage;
+int  nxp_cursor_image(NxpCursorImage *out);
+void nxp_render_size(int *w, int *h);
+
 /* Queries / misc */
 int   nxp_cursor_visible(void);
 void  nxp_cursor_pos(float *x, float *y);

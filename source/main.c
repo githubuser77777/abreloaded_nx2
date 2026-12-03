@@ -1,6 +1,6 @@
 /* main.c -- ZOOKEEPER DX Switch wrapper entry point.
  *
- * Unity 2022.3 / IL2CPP. Loads libmain + libunity + libil2cpp, then drives the
+ * Unity IL2CPP. Loads libmain + libunity + libil2cpp, then drives the
  * lifecycle the Java UnityPlayer normally runs (initJni -> recreate GFX state ->
  * render loop), calling the native entry points recovered from libunity.so's
  * JNI_OnLoad (see unity_entrypoints.h). The engine owns its own EGL/GLES3 context
@@ -85,6 +85,12 @@ unsigned long g_oc_win_addr = 0;
 u64      g_oc_sysres = 0;   /* system resource size (0 => svcMapPhysicalMemory unusable) */
 
 so_module main_mod, unity_mod, il2cpp_mod;
+/* The v4.8 port ships its CloudKit/GameKit bridge as a native library.
+ * CloudKitBridge P/Invokes (_CKB*, _GKB*) resolve against it through
+ * dlsym_fake -> so_resolve_external once it is loaded. */
+#define LIB_CLOUDKIT "libCloudKitBridgeMac.so"
+static so_module cloudkit_mod;
+static int g_have_cloudkit;
 
 /* defined in libc_shim.c; consumed by the GC stop-the-world bridge there */
 extern uintptr_t g_il2cpp_base;
@@ -494,8 +500,13 @@ __attribute__((unused)) static void nx_probe_finish(uintptr_t base) {
 }
 
 
-/* libunity ~17M + libil2cpp ~36M + headroom for relocated segments */
+/* The Unity 6 profile's three ELF load images total ~162 MiB; reserve 192 MiB
+ * so libil2cpp fits after libmain and libunity have been loaded. */
+#if ABR_TARGET_V4_8_27809
+#define SO_REGION_BYTES (192u * 1024 * 1024)
+#else
 #define SO_REGION_BYTES (160u * 1024 * 1024)
+#endif
 
 /* Reserve the virtual arena window at the TOP of the alias region (deep in the
  * 64GB region, where libnx never allocates) after verifying it is fully unmapped.
@@ -516,21 +527,28 @@ static void *overcommit_reserve_window(size_t size) {
 }
 
 /* virtmemFindStack refuses large windows even when the stack region has room, so
- * scan the region directly via svcQueryMemory for the largest 256MB-aligned
- * unmapped hole (and log the whole map for diagnosis). svcMapMemory only aliases
- * into the stack region, so the OC window must live here. */
-static void  *g_oc_win2    = NULL;   /* second-largest stack hole (OC window 2) */
-static size_t g_oc_win2_sz = 0;
+ * scan the region directly via svcQueryMemory for 64MB-aligned unmapped holes
+ * (and log the whole map for diagnosis). svcMapMemory only aliases into the
+ * stack region, so the OC windows must live here. This runs after the .so
+ * images are mapped, so every hole is genuinely free. */
+#define OC_MAX_EXTRA_WINDOWS 7
+#define OC_KEEP_FREE_BYTES   ((u64)128 * 1024 * 1024)   /* thread stacks */
+static void  *g_oc_extra[OC_MAX_EXTRA_WINDOWS];
+static size_t g_oc_extra_sz[OC_MAX_EXTRA_WINDOWS];
+static int    g_oc_extra_n;
+static void  *g_oc_commit_pool;
+static size_t g_oc_commit_pool_sz;
 extern int oc_arena_add_window(void *window, size_t window_bytes);
 static void *oc_find_stack_window(size_t want, size_t *out_size) {
   *out_size = 0;
+  g_oc_extra_n = 0;
   u64 sbase = 0, ssize = 0;
   svcGetInfo(&sbase, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0);
   svcGetInfo(&ssize, InfoType_StackRegionSize,    CUR_PROCESS_HANDLE, 0);
   if (!sbase || !ssize) return NULL;
-  u64 end = sbase + ssize, a = sbase, best_a = 0, best_l = 0, sec_a = 0, sec_l = 0;
-  const u64 so_tail = (SO_REGION_BYTES + MMAP_ARENA_ALIGN - 1) &
-                      ~(MMAP_ARENA_ALIGN - 1);
+  u64 hole_a[16], hole_l[16];
+  int nh = 0;
+  u64 end = sbase + ssize, a = sbase, best_l = 0;
   int holes = 0, mapped = 0;
   while (a < end) {
     MemoryInfo mi; u32 pi;
@@ -540,42 +558,105 @@ static void *oc_find_stack_window(size_t want, size_t *out_size) {
     if (mi.type == MemType_Unmapped) {
       u64 hs = ms < sbase ? sbase : ms, he = me > end ? end : me;
       if (he > hs) {
-        if (he - hs > best_l) { sec_l = best_l; sec_a = best_a; best_l = he - hs; best_a = hs; }
-        else if (he - hs > sec_l) { sec_l = he - hs; sec_a = hs; }
+        if (he - hs > best_l) best_l = he - hs;
         if (holes < 8)
           debugPrintf("[oc] stack hole %d: %p .. %p (%u MB)\n",
-                      holes++, (void *)hs, (void *)he, (unsigned)((he - hs) >> 20));
+                      holes, (void *)hs, (void *)he, (unsigned)((he - hs) >> 20));
+        holes++;
+        u64 al = (hs + (MMAP_ARENA_ALIGN - 1)) & ~(u64)(MMAP_ARENA_ALIGN - 1);
+        if (al < he && nh < 16) {
+          u64 len = (he - al) & ~(u64)(MMAP_ARENA_ALIGN - 1);
+          if (len) { hole_a[nh] = al; hole_l[nh] = len; nh++; }
+        }
       }
     } else mapped++;
     a = me;
   }
   debugPrintf("[oc] stack scan: base=%p size=%u MB, %d holes, %d mapped spans, largest=%u MB\n",
               (void *)sbase, (unsigned)(ssize >> 20), holes, mapped, (unsigned)(best_l >> 20));
-  if (!best_a) return NULL;
-  if (sec_a) {   /* stash the runner-up for OC window 2 */
-    u64 a2 = (sec_a + (MMAP_ARENA_ALIGN - 1)) & ~(MMAP_ARENA_ALIGN - 1);
-    if (a2 < sec_a + sec_l) {
-      u64 v2 = ((sec_a + sec_l) - a2) & ~(MMAP_ARENA_ALIGN - 1);
-      if (v2 > want) v2 = want;
-      /* Keep a contiguous stack-region tail for Switch 2 .so mappings. Those
-       * writable image pages use svcMapMemory, which rejects ASLR/heap-region
-       * destinations. Round up so both this window and its retained tail stay
-       * on the arena's 64 MB granularity. */
-      if (v2 > so_tail) v2 -= so_tail;
-      else v2 = 0;
-      if (v2) { g_oc_win2 = (void *)a2; g_oc_win2_sz = v2; }
+  if (!nh) return NULL;
+  /* largest first */
+  for (int i = 1; i < nh; i++)
+    for (int j = i; j > 0 && hole_l[j] > hole_l[j - 1]; j--) {
+      u64 t = hole_a[j]; hole_a[j] = hole_a[j - 1]; hole_a[j - 1] = t;
+      t = hole_l[j]; hole_l[j] = hole_l[j - 1]; hole_l[j - 1] = t;
+    }
+  /* Leave the smallest hole that can hold OC_KEEP_FREE_BYTES unreserved, so
+   * libnx can still place thread stacks; fall back to the smallest hole. */
+  int keep = nh - 1;
+  for (int i = nh - 1; i > 0; i--)
+    if (hole_l[i] >= OC_KEEP_FREE_BYTES) { keep = i; break; }
+  if (nh == 1) keep = -1;
+  for (int i = 1; i < nh && g_oc_extra_n < OC_MAX_EXTRA_WINDOWS; i++) {
+    if (i == keep) continue;
+    g_oc_extra[g_oc_extra_n] = (void *)hole_a[i];
+    g_oc_extra_sz[g_oc_extra_n] = hole_l[i];
+    g_oc_extra_n++;
+  }
+  u64 avail = hole_l[0];
+  if (avail > want) avail = want;
+  *out_size = avail;
+  return (void *)hole_a[0];
+}
+
+static void oc_arena_prepare_pool(void) {
+  size_t pool_sz = OC_POOL_BYTES;
+  for (;;) {
+    g_oc_commit_pool = memalign(0x1000, pool_sz);
+    if (g_oc_commit_pool || pool_sz <= OC_POOL_MIN_BYTES) break;
+    pool_sz -= (size_t)128 * 1024 * 1024;
+    debugPrintf("[oc] pool %u MB did not fit -- retrying at %u MB\n",
+                (unsigned)((pool_sz + (128u << 20)) >> 20), (unsigned)(pool_sz >> 20));
+  }
+  if (g_oc_commit_pool)
+    g_oc_commit_pool_sz = pool_sz;
+}
+
+static void oc_arena_setup(void) {
+  debugLogNote("[boot] checkpoint: before overcommit arena setup\n");
+  size_t winsz = 0;
+  void *win = oc_find_stack_window(OC_WINDOW_BYTES, &winsz);
+  VirtmemReservation *rv = NULL;
+  if (win && winsz) {
+    virtmemLock();
+    rv = virtmemAddReservation(win, winsz);
+    virtmemUnlock();
+  }
+  if (win && rv && winsz && g_oc_commit_pool) {
+    if (oc_arena_init(win, winsz, g_oc_commit_pool, g_oc_commit_pool_sz)) {
+      debugPrintf("[oc] ARMED: window %u MB @ %p, pool %u MB @ %p, heap-backed arena %u MB "
+                  "(total reserve %u MB)%s\n",
+                  (unsigned)(winsz >> 20), win, (unsigned)(g_oc_commit_pool_sz >> 20),
+                  g_oc_commit_pool,
+                  (unsigned)(g_mmap_arena_size >> 20),
+                  (unsigned)((winsz + g_mmap_arena_size) >> 20),
+                  g_oc_commit_pool_sz < OC_POOL_BYTES ? "  [stepped down from OC_POOL_BYTES]" : "");
+      size_t total = winsz;
+      for (int i = 0; i < g_oc_extra_n; i++) {
+        virtmemLock();
+        VirtmemReservation *rv2 = virtmemAddReservation(g_oc_extra[i], g_oc_extra_sz[i]);
+        virtmemUnlock();
+        if (rv2 && oc_arena_add_window(g_oc_extra[i], g_oc_extra_sz[i])) {
+          total += g_oc_extra_sz[i];
+          debugPrintf("[oc] ARMED window %d: %u MB @ %p (total window VA %u MB)\n",
+                      i + 2, (unsigned)(g_oc_extra_sz[i] >> 20), g_oc_extra[i],
+                      (unsigned)(total >> 20));
+        }
+      }
+    } else {
+      debugPrintf("[oc] DISABLED: pool=%p init failed -> heap-backed only\n",
+                  g_oc_commit_pool);
+    }
+  } else {
+    debugPrintf("[oc] DISABLED: no usable stack hole (win=%p sz=%u MB rv=%p) -> heap-backed only\n",
+                win, (unsigned)(winsz >> 20), (void *)rv);
+    if (g_oc_commit_pool) {
+      free(g_oc_commit_pool);
+      g_oc_commit_pool = NULL;
+      g_oc_commit_pool_sz = 0;
     }
   }
-  u64 aligned = (best_a + (MMAP_ARENA_ALIGN - 1)) & ~(MMAP_ARENA_ALIGN - 1);
-  if (aligned >= best_a + best_l) return NULL;
-  u64 avail = ((best_a + best_l) - aligned) & ~(MMAP_ARENA_ALIGN - 1);
-  if (!avail) return NULL;
-  if (avail > want) avail = want;
-  /* Keep a contiguous stack-region tail for Switch 2 shared-library mappings. */
-  if (avail <= so_tail) return NULL;
-  avail -= so_tail;
-  *out_size = avail;
-  return (void *)aligned;
+  debugLogNote("[boot] checkpoint: overcommit arena setup complete\n");
 }
 
 /* Try to set up alias-region overcommit, recording each step's outcome into the
@@ -842,8 +923,8 @@ static void check_data(int mounted) {
 static int load_module(so_module *mod, const char *name) {
   char path[768];
   snprintf(path, sizeof path, "%s/%s", DATA_ROOT, name);
-  if (so_load(mod, path, heap_so_base, heap_so_limit) < 0)
-    return -1;
+  const int rc = so_load(mod, path, heap_so_base, heap_so_limit);
+  if (rc < 0) return rc;
   size_t used = ALIGN_MEM(mod->load_size, 0x1000);
   heap_so_base = (char *)heap_so_base + used;
   heap_so_limit -= used;
@@ -1266,8 +1347,8 @@ int main(int argc, char *argv[]) {
   {
     debugLogNote("[boot] checkpoint: before read_config(%s)\n", DATA_ROOT "/" CONFIG_NAME);
     int crc = read_config(DATA_ROOT "/" CONFIG_NAME);
-    debugLogNote("[boot] checkpoint: read_config returned %d (handheld_res=%d docked_res=%d)\n",
-                 crc, config.handheld_res, config.docked_res);
+    debugLogNote("[boot] checkpoint: read_config returned %d (handheld_res=%d docked_res=%d target_fps=%d)\n",
+                 crc, config.handheld_res, config.docked_res, config.target_fps);
     if (crc != 0) {
       int wrc = write_config(DATA_ROOT "/" CONFIG_NAME);
       debugLogNote("[boot] checkpoint: write_config returned %d\n", wrc);
@@ -1394,6 +1475,14 @@ int main(int argc, char *argv[]) {
     debugPrintf("[boot] mem layout: newlib=%u MB, mmap arena=%u MB @ %p\n",
                 (unsigned)((fake_heap_end - fake_heap_start) / (1024 * 1024)),
                 (unsigned)(g_mmap_arena_size / (1024 * 1024)), g_mmap_arena_base);
+    {
+      const struct mallinfo mi = mallinfo();
+      debugLogNote("[boot] newlib heap: sbrk'd=%u MB in-use=%u MB free=%u MB, "
+                   "sbrk headroom=%u MB\n",
+                   (unsigned)(mi.arena >> 20), (unsigned)(mi.uordblks >> 20),
+                   (unsigned)(mi.fordblks >> 20),
+                   (unsigned)((size_t)(fake_heap_end - (char *)sbrk(0)) >> 20));
+    }
     if (g_overcommit)
       debugPrintf("[boot] OVERCOMMIT on: heap shrunk to %u MB, freed %u MB physical; "
                   "arena reserved virtual @ %p (commit on demand)\n",
@@ -1484,65 +1573,7 @@ int main(int argc, char *argv[]) {
   }
 
   debugLogNote("[boot] checkpoint: heap svcMapMemory probe complete\n");
-
-  /* Arm the stack-region overcommit arena. The boot probe confirmed svcMapMemory
-   * aliases heap pages into the stack region; Unity reserves ~2.8GB of PROT_NONE
-   * pools but commits only ~80MB. Reserve a 1280MB stack-region window (cheap
-   * address space) + a 256MB heap commit-pool; the OC arena (libc_shim.c) then
-   * holds Unity's big reservations there and aliases pool pages in on mprotect.
-   * Any failure leaves OC disabled and the engine runs on the heap-backed arena. */
-  {
-    debugLogNote("[boot] checkpoint: before overcommit arena setup\n");
-    void *pool = NULL;
-    size_t winsz = 0;
-    void *win = oc_find_stack_window(OC_WINDOW_BYTES, &winsz);
-    VirtmemReservation *rv = NULL;
-    if (win && winsz) {
-      virtmemLock();
-      rv = virtmemAddReservation(win, winsz);   // keep libnx thread stacks out
-      virtmemUnlock();
-    }
-    if (win && rv && winsz) {
-      /* Step down rather than give up. A single memalign() of the full pool used
-       * to be all-or-nothing: if it did not fit, OC was DISABLED and the engine
-       * fell back to the heap-backed arena alone -- which at its current size has
-       * no chance. That made OC_POOL_BYTES dangerous to raise, because the
-       * failure mode of asking for too much was a dead boot rather than a
-       * smaller pool. Now the ladder retries in 128 MB steps down to
-       * OC_POOL_MIN_BYTES, so raising the constant can only ever help. */
-      size_t pool_sz = OC_POOL_BYTES;
-      for (;;) {
-        pool = memalign(0x1000, pool_sz);
-        if (pool || pool_sz <= OC_POOL_MIN_BYTES) break;
-        pool_sz -= (size_t)128 * 1024 * 1024;
-        debugPrintf("[oc] pool %u MB did not fit -- retrying at %u MB\n",
-                    (unsigned)((pool_sz + (128u << 20)) >> 20), (unsigned)(pool_sz >> 20));
-      }
-      if (pool && oc_arena_init(win, winsz, pool, pool_sz)) {
-        debugPrintf("[oc] ARMED: window %u MB @ %p, pool %u MB @ %p, heap-backed arena %u MB "
-                    "(total reserve %u MB)%s\n",
-                    (unsigned)(winsz >> 20), win, (unsigned)(pool_sz >> 20), pool,
-                    (unsigned)(g_mmap_arena_size >> 20),
-                    (unsigned)((winsz + g_mmap_arena_size) >> 20),
-                    pool_sz < OC_POOL_BYTES ? "  [stepped down from OC_POOL_BYTES]" : "");
-        if (g_oc_win2 && g_oc_win2_sz) {
-          virtmemLock();
-          VirtmemReservation *rv2 = virtmemAddReservation(g_oc_win2, g_oc_win2_sz);
-          virtmemUnlock();
-          if (rv2 && oc_arena_add_window(g_oc_win2, g_oc_win2_sz))
-            debugPrintf("[oc] ARMED window 2: %u MB @ %p (total window VA %u MB)\n",
-                        (unsigned)(g_oc_win2_sz >> 20), g_oc_win2,
-                        (unsigned)((winsz + g_oc_win2_sz) >> 20));
-        }
-      }
-      else
-        debugPrintf("[oc] DISABLED: pool=%p init failed -> heap-backed only\n", pool);
-    } else {
-      debugPrintf("[oc] DISABLED: no usable stack hole (win=%p sz=%u MB rv=%p) -> heap-backed only\n",
-                  win, (unsigned)(winsz >> 20), (void *)rv);
-    }
-  }
-  debugLogNote("[boot] checkpoint: overcommit arena setup complete\n");
+  oc_arena_prepare_pool();
 
   /* fbstub45 PORTRAIT: ZOOKEEPER is a portrait game. Report a portrait surface
    * (W<H) everywhere Unity reads dimensions so the engine renders upright. The
@@ -1656,17 +1687,42 @@ int main(int argc, char *argv[]) {
   debugLogNote("[boot] checkpoint: before module loading\n");
   debugPrintf("[boot] loading modules...\n");
   debugLogNote("[boot] checkpoint: before libmain load\n");
-  if (load_module(&main_mod,   LIB_MAIN)   < 0) fatal_error("Could not load %s", LIB_MAIN);
+  int load_rc = load_module(&main_mod, LIB_MAIN);
+  if (load_rc < 0)
+    fatal_error("Could not load %s (loader rc %d; profile %s; SO reserve %u MiB)",
+                LIB_MAIN, load_rc, GAME_VERSION_NAME,
+                (unsigned)(SO_REGION_BYTES / (1024 * 1024)));
   debugLogNote("[boot] checkpoint: libmain load complete\n");
   debugPrintf("[boot] loaded libmain   @ virtbase %p\n", (void *)main_mod.load_virtbase);
   debugLogNote("[boot] checkpoint: before libunity load\n");
-  if (load_module(&unity_mod,  LIB_UNITY)  < 0) fatal_error("Could not load %s", LIB_UNITY);
+  load_rc = load_module(&unity_mod, LIB_UNITY);
+  if (load_rc < 0)
+    fatal_error("Could not load %s (loader rc %d; profile %s; SO reserve %u MiB)",
+                LIB_UNITY, load_rc, GAME_VERSION_NAME,
+                (unsigned)(SO_REGION_BYTES / (1024 * 1024)));
   debugLogNote("[boot] checkpoint: libunity load complete\n");
   debugPrintf("[boot] loaded libunity  @ virtbase %p\n", (void *)unity_mod.load_virtbase);
   debugLogNote("[boot] checkpoint: before libil2cpp load\n");
-  if (load_module(&il2cpp_mod, LIB_IL2CPP) < 0) fatal_error("Could not load %s", LIB_IL2CPP);
+  load_rc = load_module(&il2cpp_mod, LIB_IL2CPP);
+  if (load_rc < 0)
+    fatal_error("Could not load %s (loader rc %d; profile %s; SO reserve %u MiB)",
+                LIB_IL2CPP, load_rc, GAME_VERSION_NAME,
+                (unsigned)(SO_REGION_BYTES / (1024 * 1024)));
   debugLogNote("[boot] checkpoint: libil2cpp load complete\n");
   debugPrintf("[boot] loaded libil2cpp @ virtbase %p\n", (void *)il2cpp_mod.load_virtbase);
+  {
+    char ckb_path[768];
+    struct stat ckb_st;
+    snprintf(ckb_path, sizeof ckb_path, "%s/%s", DATA_ROOT, LIB_CLOUDKIT);
+    if (stat(ckb_path, &ckb_st) == 0) {
+      load_rc = load_module(&cloudkit_mod, LIB_CLOUDKIT);
+      g_have_cloudkit = load_rc >= 0;
+      debugLogNote("[boot] %s load rc=%d\n", LIB_CLOUDKIT, load_rc);
+    } else {
+      debugLogNote("[boot] %s not present -- cloud bridge P/Invokes will not resolve\n",
+                   LIB_CLOUDKIT);
+    }
+  }
 
 
 
@@ -1693,6 +1749,10 @@ int main(int argc, char *argv[]) {
   debugLogNote("[boot] checkpoint: libunity finalize complete\n");
   so_finalize(&il2cpp_mod); so_flush_caches(&il2cpp_mod);
   debugLogNote("[boot] checkpoint: libil2cpp finalize complete\n");
+  if (g_have_cloudkit) { so_finalize(&cloudkit_mod); so_flush_caches(&cloudkit_mod); }
+  /* Scan only after module mappings exist: an earlier stack-hole snapshot can
+   * select a range that the loader subsequently occupies for libil2cpp. */
+  oc_arena_setup();
   debugLogNote("[boot] checkpoint: before libunity patching\n");
   debugPrintf("[boot] modules finalized + flushed (canary-patch disabled)\n");
 
@@ -1765,6 +1825,29 @@ int main(int argc, char *argv[]) {
                   "libunity differs (see PORTING)\n", *(volatile uint32_t *)(ub + ABR_PACING_GETTER));
     }
 
+#if ABR_HAVE_DEBUGGER_WAIT_BYPASS
+    /* Unity 6's wait routine logs "Wait for debugger to attach" and blocks
+     * nativeRender until a debugger or Android volume-key confirmation arrives.
+     * Neither exists on Switch, so report the wait as confirmed, but only when
+     * both instructions match this exact libunity build. */
+    {
+      volatile uint32_t *wait_state =
+        (volatile uint32_t *)(ub + ABR_DEBUGGER_WAIT_STATE_RVA);
+      if (wait_state[0] == ABR_DEBUGGER_WAIT_STATE_WORD &&
+          wait_state[1] == ABR_DEBUGGER_WAIT_BRANCH_WORD) {
+        const uint32_t confirmed = 0x52800034u; /* mov w20, #1 */
+        so_patch_code((void *)wait_state, &confirmed, sizeof confirmed);
+        debugPrintf("[debug] bypassed Unity debugger-attach wait @libunity+0x%x\n",
+                    (unsigned)ABR_DEBUGGER_WAIT_STATE_RVA);
+      } else {
+        debugPrintf("[debug] SKIP debugger-wait bypass @libunity+0x%x: "
+                    "unexpected instructions %08x %08x\n",
+                    (unsigned)ABR_DEBUGGER_WAIT_STATE_RVA,
+                    wait_state[0], wait_state[1]);
+      }
+    }
+#endif
+
     /* fbstub66: neutralise FMOD's OpenSL buffer-geometry validation.
      *
      * After slCreateEngine succeeds, FMOD's OpenSL init (+0xce67a0 -> continuation
@@ -1826,14 +1909,27 @@ int main(int argc, char *argv[]) {
   debugLogNote("[boot] checkpoint: libunity init array complete\n");
   so_execute_init_array(&il2cpp_mod);
   debugLogNote("[boot] checkpoint: libil2cpp init array complete\n");
-  so_free_temp(&main_mod); so_free_temp(&unity_mod); so_free_temp(&il2cpp_mod);
+  if (g_have_cloudkit) so_execute_init_array(&cloudkit_mod);
+  debugLogNote("[boot] checkpoint: before freeing ELF temp buffers\n");
+  so_free_temp(&main_mod);
+  debugLogNote("[boot] checkpoint: freed libmain ELF temp buffer\n");
+  so_free_temp(&unity_mod);
+  debugLogNote("[boot] checkpoint: freed libunity ELF temp buffer\n");
+  so_free_temp(&il2cpp_mod);
+  debugLogNote("[boot] checkpoint: freed libil2cpp ELF temp buffer\n");
+  if (g_have_cloudkit) so_free_temp(&cloudkit_mod);
   debugPrintf("[boot] init arrays done\n");
 
   /* fake JNI + our environment, then HID */
+  debugLogNote("[boot] checkpoint: before jni_init\n");
   jni_init();
+  debugLogNote("[boot] checkpoint: jni_init complete\n");
   unity_environment_init(DATA_ROOT);
+  debugLogNote("[boot] checkpoint: Unity environment setup complete\n");
   android_native_update_mode();
+  debugLogNote("[boot] checkpoint: native mode setup complete\n");
   android_native_input_init();
+  debugLogNote("[boot] checkpoint: native input setup complete\n");
   debugPrintf("[boot] jni + env + hid ready\n");
 
   /* resolve UnityPlayer natives (load_virtbase + recovered offsets) */
@@ -1846,6 +1942,7 @@ int main(int argc, char *argv[]) {
   Unity_nativeFocusChanged       = (fn_vz)      UNITY_RESOLVE(unity_mod, OFF_nativeFocusChanged);
   Unity_nativeDone               = (fn_z)       UNITY_RESOLVE(unity_mod, OFF_nativeDone);
   Unity_nativeApplicationUnload  = (fn_v)       UNITY_RESOLVE(unity_mod, OFF_nativeApplicationUnload);
+  debugLogNote("[boot] checkpoint: Unity entry points resolved\n");
   debugPrintf("[boot] entry points resolved (initJni=%p render=%p)\n",
               (void *)Unity_initJni, (void *)Unity_nativeRender);
 
@@ -1857,6 +1954,13 @@ int main(int argc, char *argv[]) {
   extern void *fake_env, *fake_unityplayer_thiz, *fake_context_obj, *fake_surface_obj;
   extern void *fake_vm;
 
+  /* Android's Java main thread normally has a native looper before Unity loads.
+   * Prepare the equivalent on this thread so JNI_OnLoad's ALooper_forThread()
+   * sees the UI looper instead of reporting that it is missing. */
+  ALooper *main_looper = ALooper_prepare(0);
+  debugPrintf("[boot] UI thread native looper %s (%p)\n",
+              main_looper ? "prepared" : "prepare failed", (void *)main_looper);
+
   /* Call libunity's real JNI_OnLoad(fake_vm) FIRST. It runs jni::Initialize(),
    * which caches the JavaVM into libunity's internal JNI manager; without this
    * ScopedJNI/LocalScope inside initJni get a NULL JNIEnv and crash. It also
@@ -1866,7 +1970,9 @@ int main(int argc, char *argv[]) {
     typedef int (*fn_jnionload)(void *vm, void *reserved);
     fn_jnionload Unity_JNI_OnLoad = (fn_jnionload)UNITY_RESOLVE(unity_mod, OFF_JNI_OnLoad);
     debugPrintf("[boot] calling JNI_OnLoad(fake_vm)...\n");
+    debugLogNote("[boot] checkpoint: before Unity JNI_OnLoad\n");
     int jver = Unity_JNI_OnLoad(fake_vm, NULL);
+    debugLogNote("[boot] checkpoint: Unity JNI_OnLoad returned 0x%x\n", jver);
     debugPrintf("[boot] JNI_OnLoad returned 0x%x\n", jver);
   }
 
@@ -2026,14 +2132,20 @@ int main(int argc, char *argv[]) {
    * are answered by firebase_stub.c through dlsym_fake.) */
 
   debugPrintf("[boot] calling initJni...\n");
-  Unity_initJni(fake_env, fake_unityplayer_thiz, fake_context_obj);
+  debugLogNote("[boot] checkpoint: before Unity initJni\n");
+  Unity_initJni(fake_env, fake_unityplayer_thiz, fake_context_obj, 0);
+  debugLogNote("[boot] checkpoint: Unity initJni returned\n");
   debugPrintf("[boot] initJni returned; nativeRecreateGfxState...\n");
+  debugLogNote("[boot] checkpoint: before nativeRecreateGfxState\n");
   Unity_nativeRecreateGfxState(fake_env, fake_unityplayer_thiz, 0, fake_surface_obj);
+  debugLogNote("[boot] checkpoint: nativeRecreateGfxState returned\n");
 #ifndef __SWITCH2__
   nx_gpu_probe();   /* Switch 1 Nouveau hardware-vs-software ASTC diagnostic */
 #endif
   debugPrintf("[boot] gfx state created; sendSurfaceChanged...\n");
+  debugLogNote("[boot] checkpoint: before nativeSendSurfaceChanged\n");
   Unity_nativeSendSurfaceChanged(fake_env, fake_unityplayer_thiz);
+  debugLogNote("[boot] checkpoint: nativeSendSurfaceChanged returned\n");
   debugPrintf("[boot] surface change sent; resuming + focusing player loop\n");
 
   /* CRITICAL: on Android the Unity player loop only advances Update/coroutines/
@@ -2044,8 +2156,11 @@ int main(int argc, char *argv[]) {
    * frame forever without ticking a single Update or coroutine -- which is why
    * StartInitializer.InitUpdate was never called. Issue the resume + focus
    * transitions the lifecycle normally would before the render loop. */
+  debugLogNote("[boot] checkpoint: before nativeResume\n");
   Unity_nativeResume(fake_env, fake_unityplayer_thiz);
+  debugLogNote("[boot] checkpoint: nativeResume returned\n");
   Unity_nativeFocusChanged(fake_env, fake_unityplayer_thiz, 1 /* hasFocus */);
+  debugLogNote("[boot] checkpoint: nativeFocusChanged returned\n");
   debugPrintf("[boot] resumed + focus=true; entering render loop\n");
 #if ABR_HAVE_TIME_FIX
 #if ABR_HAVE_TIME_FIX
@@ -2062,7 +2177,9 @@ int main(int argc, char *argv[]) {
    * now walked while the target thread is PAUSED (the fbstub86 self-crash came
    * from resuming first and walking a live stack). 6s thresholds. Its job now:
    * catch the first-present hang and dump the thread blocked in eglSwapBuffers. */
+  debugLogNote("[boot] checkpoint: before render watchdog\n");
   diag_watchdog_start();
+  debugLogNote("[boot] checkpoint: render watchdog start returned\n");
 
   int frame = 0;
   while (appletMainLoop() && !jni_quit_requested) {
@@ -2078,7 +2195,15 @@ int main(int argc, char *argv[]) {
                             fake_env, fake_unityplayer_thiz);
     opensles_visual_frame_begin();
     const uint64_t render_t0 = armGetSystemTick();
+    if (frame == 0) {
+      debugLogSetWriteThrough(2);
+      debugLogNote("[boot] checkpoint: before first Unity nativeRender\n");
+    }
     const int rendered = Unity_nativeRender(fake_env, fake_unityplayer_thiz);
+    if (frame == 0) {
+      debugLogNote("[boot] checkpoint: first Unity nativeRender returned %d\n", rendered);
+      debugLogSetWriteThrough(0);
+    }
     const uint64_t render_ms = armTicksToNs(armGetSystemTick() - render_t0) / 1000000ull;
     opensles_visual_frame_end();
     /* swkbdShow blocks inside a JNI call made during nativeRender. Android's

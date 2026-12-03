@@ -1,49 +1,15 @@
-/* unity_entrypoints.h -- UnityPlayer native methods recovered from
- * libunity.so  (ANGRY BIRDS RELOADED, com.rovio.reloadedport 2.2.16218,
- * Unity 2022.3.7f1 build b16b3b16c7a0, arm64 / IL2CPP).
+/* unity_entrypoints.h -- UnityPlayer native methods recovered from the Angry
+ * Birds Reloaded libunity.so binaries, arm64 / IL2CPP.
  *
- * Regenerate with:  python3 tools/extract_entrypoints.py libunity.so
+ * Regenerate an entrypoint table with:
+ *   python3 tools/extract_entrypoints.py libunity.so
  *
- * IMPORTANT: these offsets are LINK-TIME addresses for THIS EXACT libunity.so.
- * They are NOT portable between games or even between Unity patch releases,
- * and getting that wrong does not fail politely -- the loader calls
- * load_virtbase + offset, so a stale offset calls into the MIDDLE OF AN
- * UNRELATED FUNCTION.
- *
- * That is exactly what happened on this port's first boot. The tree was forked
- * from the Fruit Ninja Classic+ port (Unity 2022.3.0f1), whose JNI_OnLoad sits
- * at 0x60b2e0. In THIS build JNI_OnLoad is at 0x9ca390 -- so
- * "calling JNI_OnLoad(fake_vm)" jumped into unrelated code, which ran on until
- * it called an as-yet-unbound il2cpp function pointer and branched to address
- * 0 (esr=0x82000005: instruction abort, pc=0). The lesson is in the crash
- * shape: an instruction abort at pc=0 during a hand-resolved entry point means
- * a WRONG OFFSET, not a missing shim.
- *
- * HOW THESE WERE RECOVERED
- *   Unity registers these natives with RegisterNatives from JNINativeMethod[]
- *   tables -- {const char *name, const char *sig, void *fnPtr} triples. In a
- *   PIC shared object all three fields are filled in at load time by
- *   R_AARCH64_RELATIVE relocations, so the tables are readable straight out of
- *   .rela.dyn without disassembling or running anything. In this build they
- *   live in .data (not .data.rel.ro).
- *
- *   The scan finds seven such tables; the 26-entry one at 0x179be78 is the
- *   UnityPlayer drive surface reproduced below. The other six are ARCore (3),
- *   audio-volume/orientation-lock (2), HFP status (3), Camera2 (4), managed
- *   proxy helpers (3) and FMOD (3) -- none of which this port invokes.
- *
- *   Cross-checks: JNI_OnLoad is an EXPORTED symbol here, so its offset comes
- *   from .dynsym rather than the table scan and agrees independently; and all
- *   26 natives land in 0x9c956c..0x9ca338, contiguous with JNI_OnLoad at
- *   0x9ca390, which is the layout you expect when they are all emitted from
- *   the same translation unit.
- *
- *   Every signature was checked against the typedefs at the bottom of this
- *   file: initJni (Landroid/content/Context;)V and nativeRecreateGfxState
- *   (ILandroid/view/Surface;)V match fn_initJni / fn_gfxstate, nativeRender
- *   ()Z matches fn_z, nativeInjectEvent (Landroid/view/InputEvent;)Z matches
- *   fn_inject, and so on -- so the calling convention is unchanged from the
- *   base port even though every address moved.
+ * Offsets are link-time addresses for one exact libunity.so and are selected
+ * by ABR_TARGET_V4_8_27809. They are not portable across game or Unity builds:
+ * a stale offset calls into an unrelated function. JNI_OnLoad comes from the
+ * exported symbol table; drive entrypoints come from Unity's relocated
+ * JNINativeMethod tables. The v4.8.27809 table also changes initJni's signature,
+ * so its extra integer argument is supplied by the caller.
  *
  * Runtime address = unity_mod.load_virtbase + offset (the .so links at base 0).
  */
@@ -54,6 +20,21 @@
 #include "so_util.h"
 
 /* ---- UnityPlayer native method offsets (link-time vaddr) ---------------- */
+#if ABR_TARGET_V4_8_27809
+/* v4.8.27809, Unity 6000.0.77f1; recovered from its JNINativeMethod table
+ * and exported JNI_OnLoad symbol in libunity.so. */
+#define OFF_JNI_OnLoad                    0xa7103c
+#define OFF_initJni                       0xa6fe8c
+#define OFF_nativeRecreateGfxState        0xa70158
+#define OFF_nativeSendSurfaceChangedEvent 0xa701c0
+#define OFF_nativeRender                  0xa7042c
+#define OFF_nativeInjectEvent             0xa7048c
+#define OFF_nativeResume                  0xa70044
+#define OFF_nativeFocusChanged            0xa700f4
+#define OFF_nativeDone                    0xa6ff00
+#define OFF_nativeApplicationUnload       0xa700a4
+#else
+/* v2.2.16218, Unity 2022.3.7f1. */
 /* JNI_OnLoad */
 #define OFF_JNI_OnLoad                    0x9ca390 /* (JavaVM*,reserved)->jint  caches VM, registers natives */
 /* drive-critical */
@@ -96,9 +77,10 @@
  * fail loudly instead of jumping into the middle of an unrelated function. */
 #define OFF_nativeHidePreservedContent    0x0      /* ABSENT in 2022.3.7f1 -- do not call */
 #define ABR_HAVE_HIDE_PRESERVED_CONTENT    0
+#endif
 
 /* ---- JNI native signatures: ret (*)(JNIEnv*, jobject thiz, args...) ----- */
-typedef void     (*fn_initJni)(void*,void*,void*);
+typedef void     (*fn_initJni)(void*,void*,void*,int32_t);
 typedef void     (*fn_gfxstate)(void*,void*,int32_t,void*);
 typedef void     (*fn_v)(void*,void*);
 typedef uint8_t  (*fn_z)(void*,void*);

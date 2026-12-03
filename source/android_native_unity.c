@@ -51,9 +51,9 @@ void android_native_update_mode(void){
 
   const int docked = (appletGetOperationMode() == AppletOperationMode_Console);
   int h = docked ? config.docked_res : config.handheld_res;
-  if (h != 720 && h != 1080) h = docked ? 1080 : 720;   /* belt and braces */
-  if (h == 1080) { g_w = 1920; g_h = 1080; }
-  else           { g_w = 1280; g_h = 720;  }
+  if (h != 720 && h != 1080 && h != 1440 && h != 2160) h = docked ? 1080 : 720;
+  g_h = (u32)h;
+  g_w = (u32)(h * 16 / 9);
   debugPrintf("[boot] render %ux%u (%s, config %d)\n",
               (unsigned)g_w, (unsigned)g_h, docked ? "docked" : "handheld", h);
   /* Landscape throughout: keep the engine-reported surface size equal to the
@@ -90,6 +90,17 @@ static void nx_window_set_geom(NWindow *w, u32 bw, u32 bh) {
 
 ANativeWindow *android_native_window(void){
   NWindow *w = nwindowGetDefault();
+  /* Above-1080p buffers depend on the display service accepting them. If it
+   * refuses, drop to 1080p before Unity sizes anything from g_w/g_h. */
+  if (g_h > 1080) {
+    Result rc = nwindowSetDimensions(w, g_w, g_h);
+    if (R_FAILED(rc)) {
+      debugLogNote("[gfx] %ux%u window refused (rc=0x%x) -- falling back to 1920x1080\n",
+                   (unsigned)g_w, (unsigned)g_h, rc);
+      g_w = 1920; g_h = 1080;
+      screen_width = (int)g_w; screen_height = (int)g_h;
+    }
+  }
   nx_window_set_geom(w, g_w, g_h);
   return (ANativeWindow *)w;
 }

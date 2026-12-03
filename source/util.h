@@ -14,6 +14,9 @@
 int debugPrintf(char *text, ...);
 void debugLogForceOn(void); /* enable logging even in a DEBUG_LOG 0 build      */
 int  debugLogNote(char *text, ...);  /* rare important event; always written    */
+void debugLogEmergency(char *text, ...); /* direct write without the log mutex  */
+void debugLogSetWriteThrough(int on);    /* 1: flush every line; 2: also verbose */
+int  debugLogWriteThroughActive(void);
 void debugLogFlush(void);   /* force-flush the log buffer (crash handler) */
 void debugLogClose(void);   /* flush + fsync + close: crash path only     */
 int  debugLogTryLock(void); /* GC stop-world safety check                 */

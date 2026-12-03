@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "util.h"
+#include "config.h"
 #include "so_util.h"
 #include "nx_patch_abr.h"   /* ABR_IL2CPP_LIVENESS_* frame map (round 129) */
 #include "jni_fake.h"              /* jni_approx_summary (round 130) */
@@ -414,6 +415,13 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
    * always worth recording -- switch logging on so this dump reaches the card.
    * debug.log then contains just the [xd] block, which is the useful part. */
   debugLogForceOn();
+  {
+    char s1[96], s2[96];
+    debugLogEmergency("[xd] CRASH build=%s pc=%s lr=%s far=%016lx esr=%08x desc=0x%x\n",
+                      ABR_SRC_REV, xd_sym(ctx->pc.x, s1, sizeof s1),
+                      xd_sym(ctx->lr.x, s2, sizeof s2),
+                      (unsigned long)ctx->far.x, ctx->esr, ctx->error_desc);
+  }
   debugLogFlush();   /* persist everything logged before the fault */
   char b1[96], b2[96], b3[96];
   debugPrintf("[xd] ================= USER EXCEPTION =================\n");

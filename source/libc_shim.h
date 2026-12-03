@@ -51,6 +51,9 @@ int __system_property_get_fake(const char *name, char *value);
 unsigned long getauxval_fake(unsigned long type);
 int gettid_fake(void);
 long syscall_fake(long number, ...);
+long process_vm_readv_fake(long pid, const void *local_iov, unsigned long local_iovcnt,
+                           const void *remote_iov, unsigned long remote_iovcnt,
+                           unsigned long flags);
 void sincosf_fake(float x, float *s, float *c);
 int sched_get_priority_max_fake(int policy);
 int sched_get_priority_min_fake(int policy);
